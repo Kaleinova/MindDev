@@ -1,11 +1,11 @@
-# MLGiX 编译器架构与 IR 分层设计
+# MLogiX 编译器架构与 IR 分层设计
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 草案 v0.4：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`、字符串常量拼接已定；第 1 章事实已对源码核验；`pragma` 语法待拍板 |
+| 状态 | 草案 v0.6：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`（含 `?Num` 分型）、`@` 白名单、字段取代 `sensor`、`$[...]` 属性已定；R10（`?Int`）待决 |
 | 适用范围 | `mlogix/src/compiler/` 及后续的中端/后端 |
 | 读者 | 编译器实现者、语言设计者、后续接手的 agent |
-| 维护约定 | 本文件中的**分层**、**不变量**、**决策（D1–D20）** 一旦改动，必须同步更新本文件，否则视为设计回归 |
+| 维护约定 | 本文件中的**分层**、**不变量**、**决策（D1–D25）** 一旦改动，必须同步更新本文件，否则视为设计回归 |
 | 相关文档 | [语义分析设计](semantic-analyzer.md)、[语法速通](../grammar/fast-learning.md) |
 
 ---
@@ -136,7 +136,7 @@
 
 1. 用户定义的变量名（写了就有槽）。
 2. 玩家在编辑器里给链接建筑的命名（`conveyor1`、`cell1` 等）。
-3. `@` 开头的环境变量与 content（`@counter`、`@copper`、`@this`），只读（`@counter` 例外）。
+3. `@` 开头的全局量——**注意这也是一个"大杂烩"空间**：全局量（`@this`、`@time`）、content（`@copper`）、**LAccess 传感器**（`@health`）、对齐常量、颜色、音效全部注册在同一个 `@` 表里（`GlobalVars.init()`）。只读，`@counter` 除外。
 
 推论：
 
@@ -144,6 +144,7 @@
 - 编译器生成的临时变量名必须有一套**不可碰撞的 mangling**（见 7.4）。
 - 跨处理器通信靠变量名当键 → **变量名是 ABI**，被导出的名字不能被重命名或合并。
 - **`@link` 名优先于用户变量**（同名时链接胜出）。这就是编译器临时变量必须用 `__` 前缀的直接理由。
+- `@` 原样暴露会让用户撞上"`@health` 到底是传感器还是 content"的歧义，所以语言只放行白名单（见 8.8）。
 
 ### 1.8 仍需复核的事实
 
@@ -162,7 +163,7 @@
 
 ### 2.1 前端已具备（AST 层）
 
-`fn`、`struct`（含字段默认值与方法）、`enum`（单元/元组/结构体变体）、`match`、`for`、`while`、`break`/`continue`（可带标签）、`use`（模块导入）、泛型、元组、数组字面量、索引、范围、`self` 隐式接收者、**类型注解**（`Expr.Annotation`，形如 `x: Num`、`x: Num?`、`x: A | B`）。
+`fn`、`struct`（含字段默认值与方法）、`enum`（单元/元组/结构体变体）、`match`、`for`、`while`、`break`/`continue`（可带标签）、`use`（模块导入）、泛型、元组、数组字面量、索引、范围、`self` 隐式接收者、**类型标注**（`Expr.TypeAnnotation`，形如 `x: Num`、`x: Num?`、`x: A | B`）。
 
 已有 6 个 PassId：`PARSING`、`RESOLUTION`、`DESUGAR`（空壳）、`TYPE_INFERENCE`、`DATAFLOW`（空壳）、`EXHAUSTIVENESS`。
 
@@ -367,38 +368,79 @@ sealed class HirType {
     data class Tuple(val elements: Seq<HirType>) : HirType()
     data class Func(val params: Seq<HirType>, val ret: HirType, val captures: Seq<HirType>) : HirType()
     data class Array(val element: HirType, val size: Int?) : HirType()   // size = null 表示动态
+    object Null : HirType()                                              // 可空标注里的空类型
+    data class Union(val options: Seq<HirType>) : HirType()              // `?T` 与 `A | B` 都归这里
 }
 ```
 
-**`Int` 的语义（D13 / D18）**：`Int` 与 `Num` 在 HIR 是两个类型，但**底层都是 double**——区分是纯语言层的，不产生运行时表示差异。
-
-已定：
+**`Int` / `Num` 的语义（D13 / D18 / D21）**：两者在 HIR 是两个类型，但**底层都是 double**——区分是纯语言层的，不产生运行时表示差异。
 
 - 整数字面量与浮点字面量在**词法层就已区分**（`TokenType.INT` / `TokenType.NUM`）；
 - `Int → Num` 隐式（零成本）；
-- **`Num → Int` 用 `floor`**（不是 `round`），必须显式转换，不做静默截断；
-- **`Int / Int` 用 `div`，结果类型是 `Num`**——不是 `idiv`、也不是 `Int`，因为除零或溢出时结果是 `null`，`Int` 装不下；
-- **溢出与非法结果在运行时变成 `null`**。这是**运行时性质，类型系统不跟踪**。
+- **`Num → Int` 用 `floor`**，必须显式转换，不做静默截断；
+- `Int / Int` 用 `div`（**不是** `idiv`）。
 
-**对优化的直接约束**：既然 `Num` 在运行时可能是 `null`，就不能做"数学上成立但吃掉 null 情形"的折叠：
+**除法按"除数能否为 0"分两种类型（D21）**：
 
-- **恒等式全部非法**：`x + 0 → x`、`x * 1 → x`、`x / 1 → x` 都不成立——`x` 为 null 时原式得 `0`，而 `x` 本身是 null，`===` 能看出差别；
-- **会引入非有限中间值的化简非法**：`x / x → 1`、`0 / x → 0`（`x = 0` 时结果为 null）；
-- 反过来 `x - x → 0`、`x * 0 → 0` 是**合法**的（null 参与也确实得 0）；
-- 常量折叠必须按 `div` 的真实语义算，不能先折成代数恒等式。
+| 除数的静态分析结果 | 表达式类型 | 生成 |
+| --- | --- | --- |
+| 证明**非零** | `Num` | `op div`（1 条） |
+| 可能为 0 / 无法证明 | **`?Num`** | 同一个 `op div`（1 条），**不插运行时检查** |
 
-**`null` 怎么处理（D18 的配套）**：`Num` 在静态类型上**不可为 null**，因为这是运行时性质、类型系统不跟踪。
+两条路径**生成完全相同的指令**，差别只在静态类型：`?Num` 要求调用方显式判空后才能当 `Num` 用。这把"可能除零"的代价从运行时前移到编译期，且**零指令开销**。
 
-**根源（源码确认）**：`LVar.setnum` 在写回时检查 `Double.isNaN || isInfinite`，命中就把变量变成 **`null`（对象）**（`LVar.java` 的 `setnum` / `invalid`）。所以：
+**同一条规则要覆盖所有除零敏感算子**（否则只堵了一个洞）：
 
-- **不止 `div`**：`0/0`、`x/0`、浮点溢出（`1e308 * 10`）、`sqrt(-1)`、`log(-1)`——**任何产生非有限 double 的运算，结果都会变成 null**；
-- `num()` 读取 null 时返回 **0**，于是 **`null == 0` 为真**（`==` 走数值路径时两边都取 `num()`）。要区分 null 和 0，必须用 **`===`**（`strictEqual` 比较 `isobj` 标志）；
-- 因此语言层的判空必须用 `===` 或专门的 `isNull`，`x == 0` 不能当判空。
+| 算子 | 降级 | 除数可证非零 | 否则 |
+| --- | --- | --- | --- |
+| `/` | `op div` | `Num` | `?Num` |
+| `//`（整数除法） | `op idiv` | `Int` | `?Int` |
+| `%` | `op mod` | `Num` | `?Num` |
+| `%%` | `op emod` | `Num` | `?Num` |
 
-**语言策略**：
+注意 `/` 永远是**真除法**（`5 / 2 = 2.5`）；要整数除法必须写 `//`。两者不能混用，这与数学直觉相反，但和 mlog 的两个算子一一对应。
 
-- 不引入 `Num?`（会给所有算式加负担，收益极低），只提供兜底运算 `a ?? fallback`，降到 `select`（1 条指令）；
-- 编译器**不做"Num 一定有限"的假设**去优化（见上文的折叠约束）。
+**`?Int` 还是 `?Num`（R10，待定）**
+
+`//` 的除数为零时同样产 null，于是"除数未知"时它的类型有两种可能：
+
+| 方案 | `//` 的类型（除数未知） | 代价 |
+| --- | --- | --- |
+| **A. `?Int`** | `?Int` | 需要一条 `?Int → ?Num` 隐式转换；与 `+ - *` 保持一致 |
+| **B. `?Num`** | `?Num` | 丢掉整数性：`arr[i // 2]` 若要求 Int 索引，就得再插一条 `op floor` |
+
+**关键事实**：`?` 本来就必须是泛型 `Nullable<T>`——R9 让字段大量返回 `?Unit` / `?Building` / `?Content`（`getLink` 越界、`target` 为空、`sensor @type` 取不到）。所以 `Nullable<Int>` 的**边际成本约等于零**：同一个类型构造子，只是多一条 `?Int → ?Num` 转换。
+
+倾向 **A**：`//` 与 `+ - *` 一样保持 Int（数学上它本来就是整数），只有"除数可能为零"带来可空性。
+
+**但 `Int` 的实现方式很关键**：不要把 `Int` 做成带 subsumption 的子类型——那会让 HM 推断产生歧义、错误信息变差。正确做法是**在断言点插入强制转换**（`coerce(actual, expected)`），unify 本身保持严格（`Int ≠ Num`）。`Int` 在 MIR 之后**完全擦除**为 `Num`，运行期没有任何区别。
+
+**非零判定（`NonZero` 分析）**：三值格 `{非零, 可能为零, 未知}`，默认"未知"。
+
+1. 常量折叠：字面量、常量表达式；
+2. 简单证明：`abs(x) + 1`、`x * x + 1`、`len(v) + 1`、以及 `if (x !== 0)` 分支内的 `x`；
+3. 其余一律"未知" → `?Num`。
+
+**`?Num` 的消解**（三者都必须显式）：
+
+- `a ?? b` → `select dest strictEqual a null b a`（**1 条**）；
+- `if (a === null) { … } else { … }`：`else` 分支里 `a` 收窄为 `Num`（流敏感收窄，只对局部变量）；
+- `a!`（断言非空）→ 直接当 `Num`，**不插检查**，由用户负责。
+
+**`?Num` 不能隐式参与算术**：`?Num + Num` 是类型错误，必须先消解。这是刻意的——它会让"可能除零"在编译期显形。
+
+**残余风险（必须写进语言文档）**：除数非零**不等于**结果有限——`1e308 / 1e-308` 仍然溢出成 `Inf` → `null`。所以 `Num` 的承诺只是"不会因**除零**为 null"，浮点溢出仍是运行时风险。
+
+**`null` 的真实来源（源码确认）**：`LVar.setnum` 写回时检查 `Double.isNaN || isInfinite`，命中就把变量变成 **`null`（对象）**。所以 `0/0`、`x/0`、浮点溢出、`sqrt(-1)`、`log(-1)` 都会变 null。
+
+**判空的坑**：`num()` 把 null 读成 `0`，而 `==` 走数值比较时两边都取 `num()`——所以 **`null == 0` 为真**。判空只能用 `===`（比较 `isobj`）或 API 的 `isNull(x)`。
+
+**对优化的约束**（因为 `Num` 仍可能为 null）：
+
+- **恒等式全部非法**：`x + 0 → x`、`x * 1 → x`、`x / 1 → x`；
+- **可能引入非有限中间值的化简非法**：`x / x → 1`、`0 / x → 0`；
+- `x - x → 0`、`x * 0 → 0` **合法**（null 参与也确实得 0）；
+- 常量折叠按 `div` 的真实语义走，不得先折成代数恒等式。
 
 ```kotlin
 class HirFunction(
@@ -681,10 +723,17 @@ class Budget(
 
 | 语法 | 作用域 | 何时求值 | 备注 |
 | --- | --- | --- | --- |
-| `:` | **类型**（`x: Num`） | 编译期 | 现有 `Expr.Annotation` 就是它，是**类型注解**，不是装饰器 |
-| `@` | **游戏内容 / 环境变量**（`@counter`、`@copper`） | **运行期** | Lexer 目前还没有 `@` token；一旦引入就归这个域 |
-| `pragma` | **编译期指令**（栈深度、目标 profile） | 编译期 | 新增关键字，只影响代码生成 |
-| `#` | 注释 | — | Lexer 已占用 |
+| `:` | **类型**（`x: Num`、`x: T?`、`x: A \| B`） | 编译期 | `Expr.TypeAnnotation`（原名 `Expr.Annotation`），是类型标注，不是装饰器 |
+| `@` | **白名单全局量**（`@this`、`@pi`、`@mapw`、`@copper`…） | **运行期** | 只暴露 `GlobalVars` 白名单；`LAccess` 的 `@health` 等**不暴露**，改由 API 字段表达（8.8） |
+| `$[...]` / `$![...]` | **属性**（栈深度、目标 profile、inline 提示） | 编译期 | 新增；`$!` 是文件级，`$` 作用于下方元素（8.7） |
+| `#` | 注释 | — | Lexer 已占用（所以属性不能用 `#`） |
+
+**四条硬规则**：
+
+1. `@` 只用于**运行期取值**，绝不用作编译期指令。
+2. `$` 只用于**编译期元信息**，绝不产生运行期数据。
+3. `:` 只用于类型，不承载任何行为。
+4. 三者互不替代——历史上已经混用出过一次代价（`%` 被取模占用后，颜色只能写成 `0%RRGGBB`）。
 
 **`@` 不能再被复用为编译期指令**，理由有两条：
 
@@ -735,7 +784,7 @@ slot n+1..    : 局部变量与临时值（SSA 值一一对应）
 
 **深度与外部内存（决策 D12）**
 
-开发者声明需要的递归深度（语法见 8.7，当前建议 `pragma stackDepth = 200`），编译器反推需要多少外部内存：
+开发者声明需要的递归深度（语法见 8.7：`$![stackDepth = 200]`），编译器反推需要多少外部内存：
 
 ```
 帧大小 F      = 1（返回地址） + 参数数 + 局部/临时槽数（按 SSA 值数对齐）
@@ -747,7 +796,7 @@ slot n+1..    : 局部变量与临时值（SSA 值一一对应）
 反向也支持：开发者声明 `stack = 2 bank`，编译器算出 `D_max = floor(1024 / F)` 并**在编译期报告给用户**。
 
 - 默认行为：**静态计算 + 编译期告警**（不插运行时检查）。
-- 可选：`pragma stackDepthChecked = true` → 插 2 条运行时检查（`op greaterThanEq __t __sp __limit` + `jump overflow`），换"不会静默踩坏内存"。
+- 可选：`$![stackDepthChecked]` → 插 2 条运行时检查（`op greaterThanEq __t __sp __limit` + `jump overflow`），换"不会静默踩坏内存"。
 - 若声明的内存不足 → **编译期报错**，并给出"需要 X 个 bank / 你声明了 Y 个"的明确信息。
 
 **尾调用**：`DIRECT` 协议下尾调用只需 `jump`，**天然支持无限深尾递归**，不需要占栈。所以"深度"这个问题对尾递归不存在——这也是 C 方案的一个免费红利。
@@ -882,7 +931,7 @@ extern display1: Display            # 外部链接：显示屏
 ```mlx
 extern bank1: Bank
 extern bank2: Bank
-pragma stackDepth = 200   # 我预计最深递归 200 层
+$![stackDepth = 200]      # 我预计最深递归 200 层
 ```
 
 **编译器输出**
@@ -893,38 +942,107 @@ pragma stackDepth = 200   # 我预计最深递归 200 层
 ⚠️ 声明的深度 200 超过可用容量 166，需要 3 个 bank
 ```
 
-**反向用法**：只声明内存、不声明深度 → 编译器算出 `D_max` 并**作为一条编译期信息报告**（不是错误，除非开了 `pragma stackDepthChecked`）。
+**反向用法**：只声明内存、不声明深度 → 编译器算出 `D_max` 并**作为一条编译期信息报告**（不是错误，除非开了 `$![stackDepthChecked]`）。
 
-### 8.7 编译期指令（`pragma`）
+### 8.7 属性（`$[...]` / `$![...]`）
 
-**问题**：`@depth(200)` 这类写法不能用——`@` 必须留给运行期的游戏内容与环境变量（见 8.0）。可选方案：
-
-| 方案 | 例 | 问题 |
-| --- | --- | --- |
-| `@depth(200)` | 拟作属性 | **`@` 与游戏内容冲突**，且编译期/运行期混在一个 sigil 里 |
-| `#[depth(200)]` | Rust 风格 | **`#` 是行注释**，词法层就死了 |
-| `set depth 200` | 复用关键字 | `set` 已是赋值语句关键字（`Stmt.SetVar`） |
-| 只给 CLI / 配置文件 | `--stack-depth 200` | 丢失"配置随代码走"的能力，评审时看不见 |
-| **`pragma name = value`** | 新关键字 | 无冲突；可扩展；可 grep |
-
-**建议（待确认，见 11.2 R4）**：新增一个顶层语句 `pragma`。
+编译期元信息用 **Rust 风格属性**，`$` 作前缀：`#` 是注释、`@` 是运行期全局量（见 8.0），`$` 是唯一干净的 sigil。
 
 ```mlx
-pragma stackDepth = 200          # 递归深度
-pragma stackDepthChecked = true  # 是否插运行时溢出检查
-pragma target = WORLD            # 目标 profile（可被 CLI 覆盖）
+$![stackDepthChecked stackDepth=100]      # 文件级，必须出现在首个元素之前
+
+$[inline]
+fn fastPath(x: Num) -> Num { ... }
+
+$[inline always]
+fn hot(x: Num) -> Num { ... }
 ```
 
-规则：
+**语法**
 
-1. **文件级、与位置无关**（`RESOLUTION` 阶段收集），不参与作用域链。
-2. 值必须是编译期常量（字面量或常量表达式），不接受变量。
-3. **未知 pragma 名 → 报错**并给候选名（不要静默忽略，logic 的静默失败已经够多了）。
-4. 同名重复 → 后出现者覆盖，并给 warning。
-5. 只影响**代码生成**，不影响语义；因此可以安全地被 CLI 覆盖。
-6. **v1 只做全局 pragma，不做声明级属性**（`#[inline]` 之类）。等到确实需要逐函数调优时再设计，避免现在就冻结属性语法。
+```
+attribute := '$' '!'? '[' attrItem* ']'
+attrItem  := IDENT ('=' constExpr)?
+```
 
-**与 `Expr.Annotation` 的关系**：`Expr.Annotation` 是**类型注解**（`x: Num` 里的 `: Num`，以及 `x: T?` / `x: A | B` 的联合与可空），属于 8.0 表里的"类型"域，与 `pragma` 无关。文档里不再用"注解"一词指代编译期指令。
+- `$![...]` = **inner / 文件级**：作用于整个文件（等价于原 `pragma`），位置必须在任何顶层元素之前。
+- `$[...]` = **outer / 元素级**：作用于**紧随其后的一个顶层元素**（`fn` / `struct` / `enum` / `const`）。v1 **不支持语句级属性**（块内 `$[..]`），留到有真实需求再开。
+- 条目用空白分隔；`key=value` 的值必须是编译期常量；裸名（`stackDepthChecked`）等价于 `= true`。
+
+**已知属性（v1）**
+
+| 属性 | 级别 | 值 | 含义 |
+| --- | --- | --- | --- |
+| `stackDepth` | inner | `Int` | 期望支持的递归深度 |
+| `stackDepthChecked` | inner | `Bool` | 插运行时栈溢出检查（2 条指令/递归入口） |
+| `target` | inner | profile 名 | 目标处理器，可被 CLI 覆盖 |
+| `inline` | outer（`fn`） | `always` / `never` / 空 | 覆盖内联代价模型 |
+
+**规则**
+
+1. **未知属性名 → 报错**并给候选名（logic 的静默失败已经够多，不要沉默）。
+2. 同名重复 → 后者覆盖并给 warning；inner 与 outer 分开判重。
+3. 值必须是编译期常量，不接受变量。
+4. 属性只影响**代码生成**，不改语义；因此 `target` 可被命令行覆盖。
+5. **v1 只支持上表**；扩展属性必须先改本表再写实现，避免语法先于语义冻结。
+6. AST 上属性挂在**元素**上（`Stmt` 增加 `attrs: Seq<Attribute>`），**不引入新语句**；文件级属性挂在 `Stmt.Program` 上。词法上需要新增 `$`（`DOLLAR`），`!` 与 `[` 已有。
+
+**与类型标注的关系**：`Expr.TypeAnnotation` 是**类型标注**（`x: Num` 的 `: Num`，以及 `T?` / `A | B`），属于 8.0 的"类型"域，与属性无关。文档里不再用"注解"一词指代这两者。
+
+### 8.8 `@` 命名空间：白名单 + API 封装
+
+**问题**：mlog 的 `@` 是一个大杂烩——`GlobalVars.init()` 把**全局量、content、LAccess 传感器、对齐常量、颜色、音效**全都注册进同一个 `@xxx` 表。直接暴露 `@` 等于把游戏内部命名空间泄漏给用户。
+
+**策略：只暴露白名单，其余封装成 API。**
+
+#### 暴露（`@` 直接可用，全部只读）
+
+| 类别 | 成员 |
+| --- | --- |
+| 处理器自身 | `@this` `@thisx` `@thisy` `@links` `@ipt` |
+| 数学常量 | `@pi` `@e` `@degToRad` `@radToDeg` |
+| 时间 | `@time` `@tick` `@second` `@minute` `@waveNumber` `@waveTime` |
+| 地图 | `@mapw` `@maph` |
+| 网络 | `@server` `@client` |
+| 客户端 | `@clientLocale` `@clientUnit` `@clientName` `@clientTeam` `@clientMobile` `@clientMusicPlaying` `@clientCurrentMusic` |
+| 音效 | `@sfx-<name>` |
+| content | `@<item>` `@<liquid>` `@<block>` `@<unit>` `@<team>` `@<weather>` `@status-<effect>` |
+| 计数 | `@blockCount` `@unitCount` `@itemCount` `@liquidCount` |
+
+**明确不暴露（连同上一版曾列过的）**：
+
+- `@ctrlProcessor` / `@ctrlPlayer` / `@ctrlCommand`：不让用户处理裸整数，改由 `Unit.controller` 字段返回 **`Controller` 枚举**（`None` / `Processor` / `Player` / `Command`），编译器负责把枚举映射回 1/2/3。
+- `@color<Name>`：颜色已有 `0%RRGGBB` / `0%Name` 字面量语法，不需要第二套入口。
+
+> `@client*` 系列是**故意不同步**的（见 1.6）：用到它就意味着不同客户端会得到不同结果。编译器不得把它当常量或纯函数处理（`@clientName` 每次都是 volatile）。
+
+#### 不暴露（封装成 API）
+
+| 被隐藏的 | 替代形式 |
+| --- | --- |
+| `LAccess` 传感器（`@health` `@x` `@dead` `@enabled` `@totalItems` …） | **对象字段**：`unit.health`、`building.enabled`，由编译器降到 `sensor` |
+| `@counter` | 不暴露：控制流寄存器，用户不该直接写 |
+| `@unit` | 不暴露：由 `ubind` 语义管理的隐式状态 |
+| `@wait` | 不暴露：`wait` 的内部绑定变量 |
+| 对齐常量（`@center` …） | 封装成 `Align` 枚举 |
+
+**字段化的四个理由**：① 类型化——`unit.health` 能检查接收者，`@health` 写错只能运行期拿 null；② 可发现性——IDE 按类型补全，而不是甩一个两百项的 `@` 表；③ 解耦——游戏改 `LAccess` 命名只改映射表，用户代码不动；④ 同一属性在不同类型上语义不同（`@x`/`@y` 在 Unit 与 Building 上都有），可以按类型分别定义与检查。
+
+**R9 决策：字段访问完全取代 `sensor`，不留逃生口。**
+
+`LAccess` 的每一项都必须出现在某个类型的字段表里，语言**不提供**直接写 `sensor` 的语法。理由：
+
+1. 留逃生口等于留一条绕过类型检查的后门，字段表会永远停留在"常用集"；
+2. `sensor` 的第三个参数是运行期值（可以是变量），这会让 DCE/CSE 无法判断读的是哪个属性；
+3. 字段是编译期常量属性名，effect 模型能精确标 `R(ENTITY)` 甚至按属性细分。
+
+**代价**：字段表要覆盖完整，否则用户无路可走。这是有意的约束——它把"游戏加了新 `LAccess`"变成编译器的待办，而不是用户的死路。
+
+**字段 → 指令的降级**：`u.health` → `sensor __t u @health`（1 条）。字段读标 `R(ENTITY)`；`@time`/`@tick`/`@client*` 这类走 volatile 标记（7.1）。
+
+**object 字段要带可空性**：`getLink(i)` 越界返回 null、`sensor @type` 取不到返回 null、`unit.target` 可能为空——所以字段类型大量是 `?Unit` / `?Building` / `?Content`。**这正是 `?T` 必须是泛型 `Nullable<T>` 而不是"数字是否可空"标志位的根本原因**（见 R10）。
+
+**不要暴露 `@` 的另一层理由**：`@` 名字里既有 content（`@copper`）又有传感器（`@health`），它们**在同一个运行期命名空间**里。若原样暴露，用户写 `@health` 却想读单位血量时，编译器无法从语法上区分"这是传感器还是 content"，只能靠类型——那还不如直接给字段。
 
 ---
 
@@ -1004,7 +1122,7 @@ data class CompilerConfig(
     val mode: CompilationMode = CompilationMode.ALL,
     val optimize: Int = 0,
     val profile: TargetProfile = TargetProfile.LOGIC,   // 默认目标
-    val stackDepth: Int? = null,                        // pragma stackDepth 的等价物
+    val stackDepth: Int? = null,                        // $![stackDepth] 的等价物
     val maxInstructions: Int = 1000,
     val autoPartition: Boolean = true,
     val budgetReport: Boolean = false,
@@ -1047,16 +1165,22 @@ data class CompilerConfig(
 | Q7 | 内联阈值 | 先设"函数体 ≤ 20 条且调用点 ≤ 3"，需实测调整 |
 | Q8 | 命名冲突 | 报错，不自动改名 |
 | Q9 | 外部链接语法 | 独立关键字 `extern`，不复用 `use` |
-| R1 | `Int` 的除法/溢出/转换 | `Int / Int` → `div`，返回 `Num`；溢出/除零运行时为 `null`（不跟踪）；`Num → Int` 用 `floor` |
+| R1 | 除法/溢出/转换 | `Int / Int` → `div`；除数可证非零 → `Num`，否则 `?Num`；`Num → Int` 用 `floor` |
 | R2 | 字符串拼接 | **仅编译期常量拼接**——`@textBuffer` 不可读，运行期没有拼接能力 |
+| R4 | 编译期元信息语法 | **属性**：`$[...]` 元素级、`$![...]` 文件级，取代 `pragma` |
+| R6 | `@` 暴露范围 | 只暴露 `GlobalVars` 白名单；`LAccess` 走 API 字段（8.8） |
+| R7 | `?Num` 的收窄范围 | 只对"局部变量 + `if (x === null) else`"生效，暂不扩展 |
+| R8 | 溢出残余 | 不做数值范围分析；`Num` 的承诺只是"不会因除零为 null"，其余保持运行时性质 |
+| R9 | `LAccess` 暴露方式 | **完全由字段取代 `sensor`**，不留逃生口；字段表必须完整 |
+| R11 | 常量除零 | `1 / 0` 两端是常量时：warning + 折成 `null`（不报错） |
 
 ### 11.2 仍待定
 
 | # | 问题 | 为什么还没定 | 阻塞谁 |
 | --- | --- | --- | --- |
 | R3 | 宏的卫生性与跨文件能力 | comptime 先做，但宏能否生成新标识符、能否跨文件 | L1 之前 |
-| R4 | 编译期指令的语法形态 | 已排除 `@`（游戏内容）与 `#`（注释）；建议顶层 `pragma name = value`，待你拍板 | L1 |
 | R5 | 分区层是否建模"客户端差异" | 1.6 已明确逻辑不同步；但分区后的跨处理器通信是否要区分客户端，未定 | L5 |
+| R10 | `?Int` 是否独立于 `?Num` | `//` 除零同样产 null；是单开可空 Int，还是复用 `?Num`。分析见 6.1 与本次讨论 | L1 |
 
 ---
 
@@ -1158,7 +1282,12 @@ data class CompilerConfig(
 | D17 | 返回地址用 `@counter` 自定位（`op add __ra @counter 1`），不用行号 | ✅ 已定 | `set` 不吃标签；自定位同时让产物抗手工编辑 |
 | D18 | `Int / Int` → `div` 返回 `Num`；溢出/除零运行时为 `null`；`Num → Int` 用 `floor` | ✅ 已定 | 用户明确；`Int` 装不下 null，故返回 `Num` |
 | D19 | 字符串仅支持编译期常量拼接 | ✅ 已定 | `@textBuffer` 不可读，运行期无法取回 |
-| D20 | 编译期指令用顶层 `pragma name = value` | 🟡 建议待确认 | `@` 归游戏内容、`#` 是注释、`set` 已占用 |
+| D20 | 编译期元信息用属性 `$[...]` / `$![...]` | ✅ 已定 | Rust 风格；`$` 是唯一未占用的 sigil |
+| D21 | 除法按除数"能否证明非零"分型：`Num` / `?Num` | ✅ 已定 | 零指令开销，把除零风险前移到编译期 |
+| D22 | `@` 只暴露 `GlobalVars` 白名单 | ✅ 已定 | 避免泄漏游戏内部命名空间 |
+| D23 | `LAccess` 不暴露，封装成对象字段（API） | ✅ 已定 | 类型化、可发现、与游戏命名解耦 |
+| D24 | `@ctrl*` 与 `@color*` 不暴露；`@status-*`、`@*Count` 暴露 | ✅ 已定 | 控制器走 `Controller` 枚举；颜色已有 `0%` 字面量 |
+| D25 | 字段访问**完全取代** `sensor`，不留逃生口 | ✅ 已定 | 保留后门 = 字段表永远停在"常用集" |
 
 ---
 
@@ -1195,6 +1324,12 @@ data class CompilerConfig(
 | 非特权处理器上的特权指令 | **静默替换为 `InvalidStatement`**，不报错 | `LParser.java:190-192` |
 | 非有限数的归宿 | `setnum` 遇 `isNaN \|\| isInfinite` → 写回 **`null`（对象）**；因此除零/溢出/`sqrt(-1)` 全都变 null | `LVar.java` `setnum` / `invalid` |
 | `null` 与 `0` | `num()` 把 null 读成 0 → **`null == 0` 为真**；只有 `===` 能区分 | `LVar.java` `num` / `setnum` |
+| `@` 是单一命名空间 | `GlobalVars.init()` 把全局量、content、**LAccess 传感器**、对齐、颜色、音效全部注册成 `@xxx` | `logic/GlobalVars.java:41-155` |
+| 数学常量 | `@pi @e @degToRad @radToDeg`；另有 `π` 作为 `@pi` 的别名 | `GlobalVars.java:59-63` |
+| 时间/地图/网络 | `@time @tick @second @minute @waveNumber @waveTime @mapw @maph @server @client` | `GlobalVars.java:68-82` |
+| 客户端（故意不同步） | `@clientLocale @clientUnit @clientName @clientTeam @clientMobile @clientMusicPlaying @clientCurrentMusic` | `GlobalVars.java:85-91` |
+| 音效与颜色 | `@sfx-<name>`、`@color<Name>` | `GlobalVars.java:99-106,143-148` |
+| content 注册 | item / liquid / block / unit / team / weather / `@status-<name>` | `GlobalVars.java:110-141` |
 
 ### v0.2 修正（对 v0.1）
 
@@ -1222,5 +1357,20 @@ data class CompilerConfig(
 3. **修正 6.1 的折叠规则**：`x - x → 0`、`x * 0 → 0` 其实合法；真正非法的是恒等式（`x + 0 → x` 等）与 `x / x → 1`。
 4. 新增 **8.0 三套语法域**，明确 `:` / `@` / `pragma` / `#` 分属不同域。
 5. 新增 **8.7 编译期指令（`pragma`）**，替换原先的 `@depth` 写法（D20）。
-6. `Expr.Annotation` 明确为**类型/联合/可空标注**（`x: T?`、`x: A | B`），不是装饰器。
+6. `Expr.Annotation`（v0.5 已改名 `Expr.TypeAnnotation`）明确为**类型/联合/可空标注**（`x: T?`、`x: A | B`），不是装饰器。
 7. 字符串限制为**编译期常量拼接**（D19）。
+
+### v0.5 修正（对 v0.4）
+
+1. `Expr.Annotation` → **`Expr.TypeAnnotation`**（代码已改名，文档同步）。
+2. **除法分型**（D21）：除数可证非零走 `Num`，否则 `?Num`；两条路径生成同一条 `op div`，只差静态类型。**同一规则扩展到 `//`（`?Int`）、`%`、`%%`**——它们除零时同样产 null。新增 `NonZero` 分析、`?Num` 的三种消解方式、以及"除数非零 ≠ 结果有限"的残余风险（R8）。
+3. **`pragma` 改为属性**（D20）：`$![...]` 文件级、`$[...]` 元素级，Rust 风格；属性挂在 `Stmt` 上，不引入新语句。
+4. **新增 8.8 `@` 白名单**（D22/D23）：只暴露 `GlobalVars` 白名单；`LAccess` 不暴露，改由对象字段（API）表达。
+5. 8.0 语法域表加入 `$`，并写明四条"互不替代"的硬规则。
+
+### v0.6 修正（对 v0.5）
+
+1. `@` 白名单收紧：**移除 `@ctrl*` 与 `@color*`**；`@status-*`、`@*Count` 保留（D24）。控制器改由 `Unit.controller` 返回 `Controller` 枚举。
+2. **R9 定为"字段完全取代 `sensor`"**（D25），并补上"字段表必须完整"的代价说明。
+3. 明确 object 字段大量是 `?Unit` / `?Building` / `?Content` —— 这也是 `?T` 必须是泛型 `Nullable<T>` 的理由。
+4. R7 / R8 / R11 移入已定；11.2 只剩 R3（宏）、R5（分区客户端差异）、R10（`?Int`）。
