@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 草案 v0.6：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`（含 `?Num` 分型）、`@` 白名单、字段取代 `sensor`、`$[...]` 属性已定；R10（`?Int`）待决 |
+| 状态 | 草案 v0.15：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`/`?Int`、`@` 白名单、字段取代 `sensor`、`$[...]` 属性、`Option<T>`/`Null`/`Some`、非空不变式、`??` 判据、`?T` 前缀与联合拒绝、分区不区分客户端已定；R12 已落地 |
 | 适用范围 | `mlogix/src/compiler/` 及后续的中端/后端 |
 | 读者 | 编译器实现者、语言设计者、后续接手的 agent |
-| 维护约定 | 本文件中的**分层**、**不变量**、**决策（D1–D25）** 一旦改动，必须同步更新本文件，否则视为设计回归 |
+| 维护约定 | 本文件中的**分层**、**不变量**、**决策（D1–D35）** 一旦改动，必须同步更新本文件，否则视为设计回归 |
 | 相关文档 | [语义分析设计](semantic-analyzer.md)、[语法速通](../grammar/fast-learning.md) |
 
 ---
@@ -129,6 +129,12 @@
 - 需要一致性的状态，只能由逻辑自己写进**会被同步的建筑**（内存块 / 消息块 / 显示屏），而这些写入本身有延迟——这是独立课题，列入 1.8 的待验项。
 - 无头服务器上 `draw` 系列**完全不执行**（`Vars.headless` 短路），所以"客户端看到画面"与"服务端状态"本来就可以不同。
 - 分区推论不变：跨分区通信至少 3–6 条指令并引入顺序依赖，**能不分就不分**。
+- **R5 已定：分区层不区分客户端**（D36）。各客户端跑的是同一份产物、同一套分区方案，
+  编译器既不按客户端拆分区，也不为"客户端 A 与客户端 B 看到不同状态"生成任何协议。
+  理由：① 逻辑本来就各自独立执行，做不到"让某客户端看到另一客户端的状态"；
+  ② 若按客户端差异拆分区，通信协议会随人数与身份变化，而产物是静态的、只有一个；
+  ③ 唯一可观察的差异点是 `@client*` 全局量（故意不同步），把它当 volatile 读即可（8.8），
+  不需要分区层介入。需要跨客户端一致性的状态仍然只能由逻辑自己写进会被同步的建筑（1.6）。
 
 ### 1.7 命名空间
 
@@ -163,7 +169,7 @@
 
 ### 2.1 前端已具备（AST 层）
 
-`fn`、`struct`（含字段默认值与方法）、`enum`（单元/元组/结构体变体）、`match`、`for`、`while`、`break`/`continue`（可带标签）、`use`（模块导入）、泛型、元组、数组字面量、索引、范围、`self` 隐式接收者、**类型标注**（`Expr.TypeAnnotation`，形如 `x: Num`、`x: Num?`、`x: A | B`）。
+`fn`、`struct`（含字段默认值与方法）、`enum`（单元/元组/结构体变体）、`match`、`for`、`while`、`break`/`continue`（可带标签）、`use`（模块导入）、泛型、元组、数组字面量、索引、范围、`self` 隐式接收者、**类型标注**（`Expr.TypeAnnotation`，形如 `x: Num`、`x: ?Num`、`x: Array<?Num>`；联合类型 `A | B` 在 parser 就报错，D34）。
 
 已有 6 个 PassId：`PARSING`、`RESOLUTION`、`DESUGAR`（空壳）、`TYPE_INFERENCE`、`DATAFLOW`（空壳）、`EXHAUSTIVENESS`。
 
@@ -196,10 +202,11 @@
 - **Q7**：内联阈值先设"函数体 ≤ 20 条且调用点 ≤ 3"，需实测调整。
 - **Q8**：变量名与链接名冲突 → 报错，不自动改名。
 - **Q9**：外部链接用独立关键字 `extern`，不复用 `use`。
+- **R5**：分区层**不建模客户端差异**（D36）：同一份产物在所有客户端上执行同一套分区与通信，不为"不同客户端看到不同状态"生成协议；`@client*` 只按 volatile 处理。
 - **R1**：`Int / Int` → `div` 且返回 `Num`；溢出/除零运行时为 `null`（类型系统不跟踪）；`Num → Int` 用 `floor`。
 - **R2**：字符串只能**编译期常量拼接**（`@textBuffer` 不可读）。
 
-仍待细化：宏的卫生性与跨文件能力（R3）、编译期指令语法（R4）、分区是否建模客户端差异（R5）。
+仍待细化：宏的卫生性与跨文件能力（R3）。
 
 ---
 
@@ -368,8 +375,8 @@ sealed class HirType {
     data class Tuple(val elements: Seq<HirType>) : HirType()
     data class Func(val params: Seq<HirType>, val ret: HirType, val captures: Seq<HirType>) : HirType()
     data class Array(val element: HirType, val size: Int?) : HirType()   // size = null 表示动态
-    object Null : HirType()                                              // 可空标注里的空类型
-    data class Union(val options: Seq<HirType>) : HirType()              // `?T` 与 `A | B` 都归这里
+    // 没有 Null、也没有 Union：可空就是 `Option<T>`（D28 删 `Null` 类型、D34 拒绝联合），
+    // 它是普通的泛型枚举实例化，落在上面的 `Enum` 分支里。
 }
 ```
 
@@ -409,11 +416,110 @@ sealed class HirType {
 | **A. `?Int`** | `?Int` | 需要一条 `?Int → ?Num` 隐式转换；与 `+ - *` 保持一致 |
 | **B. `?Num`** | `?Num` | 丢掉整数性：`arr[i // 2]` 若要求 Int 索引，就得再插一条 `op floor` |
 
-**关键事实**：`?` 本来就必须是泛型 `Nullable<T>`——R9 让字段大量返回 `?Unit` / `?Building` / `?Content`（`getLink` 越界、`target` 为空、`sensor @type` 取不到）。所以 `Nullable<Int>` 的**边际成本约等于零**：同一个类型构造子，只是多一条 `?Int → ?Num` 转换。
+**关键事实**：`?` 必须是**泛型**的——R9 让字段大量返回 `?Unit` / `?Building` / `?Content`（`getLink` 越界、`target` 为空、`sensor @type` 取不到）。所以 `?Int` 的边际成本约等于零。
 
 倾向 **A**：`//` 与 `+ - *` 一样保持 Int（数学上它本来就是整数），只有"除数可能为零"带来可空性。
 
 **但 `Int` 的实现方式很关键**：不要把 `Int` 做成带 subsumption 的子类型——那会让 HM 推断产生歧义、错误信息变差。正确做法是**在断言点插入强制转换**（`coerce(actual, expected)`），unify 本身保持严格（`Int ≠ Num`）。`Int` 在 MIR 之后**完全擦除**为 `Num`，运行期没有任何区别。
+
+**R10 定案**：`//` 返回 `?Int`（除数可证非零时 `Int`），**索引与地址不强制 `Int`**。理由是目标机的 `read`/`write` 本来就 `numi()` 截断，强制 `Int` 只会逼出多余的 `op floor`。
+
+**可空与联合：改用 `Option<T>`（D26）**
+
+运行时事实：每个 logic 变量本身就是 `Num | Obj` 的 tagged union（`isobj` + `numval` + `objval`），但 tag 只有 **1 bit——数字 vs 对象**，而**语言层没有 typeof 指令**，读不到它。所以：
+
+- `Num | T` 理论上能用 `isobj` 当 tag（`isNumber(x) ≡ strictEqual(x, x + 0)`，2 条指令）；
+- 但 `Str | Unit` 这类"两个对象变体"**根本无法区分**，除非额外维护 tag 变量。
+
+**决定：不做通用联合类型**；可空也**不引入新的类型构造子**，改用普通泛型枚举：
+
+```mlx
+enum Option<T> {
+    Null
+    Some(T)
+}
+```
+
+**"空"的唯一化：四个 `Null` 收敛成一个**
+
+v0.14 的代码里曾有**四个** `Null` 同时存在，这正是混乱的根源（v0.15 已按下表收敛，此表保留为理由记录）：
+
+| 位置 | 现状 | 代码 |
+| --- | --- | --- |
+| **类型** | `Null` 是 prelude 里的内置类型名，可以写 `x: Null` | `BuiltinType.kt:18`、`Resolver.kt:59` |
+| **值** | `null` 字面量的类型就是那个 `Null` | `BuiltinType.kt:46` |
+| **类型糖** | `?T` 在 parser 里合成一个**名为 `Null` 的标识符** | `Parser.kt:1563` |
+| **变体** | 拟新增的 `Option.Null` | — |
+
+没有联合类型之后，`Null` 作为**类型**已经没有任何用途（它唯一的用途是拼 `Null | T`）。因此收敛为：
+
+1. **删除 `Null` 类型**：`Null` 不再是类型名；`x: Null` 报错。
+2. **`null` 的类型是 `Option<α>`**：`null` 就是 `Option.Null` 的惯用拼写，不再有自己的 `Null` 类型。
+3. **变体保留 `Null`**：与值 `null` 同词，用户只需要记一个词，不必记"变体叫 None、值叫 null"。
+4. **`?T` 直接脱糖为 `Option<T>`**：parser 不再合成 `Null` 标识符；显式 `Null | T` 因为 `Null` 不是类型而自然报错。`?` 是**前缀**，并且会下沉为通用的类型表达式前缀（`Array<?Num>` 合法）——见下面的「类型表达式文法」。
+
+结果：语言里只有**一个"空"的概念**——`Option` 的无值变体；`null` 是它的简写。
+
+**B 方案（变体保留 `Null`）的硬约束**：`null` 与 `Option.Null` **必须是同一个构造子**，不是"两个语义相似的东西"。所以：
+
+- `null` 在 HIR **脱糖为 `Option.Null`**，之后只有一种表示，不存在两套类型规则；
+- 二者在所有位置等价——表达式、模式、`===` 比较都接受任一种写法；
+- `match` 里的 `null` 模式必须被穷尽性检查算作**已覆盖 `Null` 变体**，否则 `match { null => }` 会被误判为不穷尽；
+- 诊断统一显示 `null`（更短），但接受两种写法；
+- **`Null` 仍然不是类型**：用户若写 `x: Null`，报错必须明确指向"`Null` 是 `Option` 的变体，类型请写 `Option<T>`"。这是 B 方案唯一的代价，用一条高质量诊断换掉。
+
+**顺带关掉一个洞**：既然 `null : Option<α>`，`x === null` 就要求 `x` 是 `Option<T>`。于是 `Num === null`、`0 == null` 都是**类型错误**，`null == 0` 这个运行时陷阱在编译期就消失了。
+
+**非 Option 类型必须保证非 null**：这台机器的变量默认值是 null，所以"`Unit` 类型不为空"需要编译器维护——`let` 必须有初始化（或 definite assignment 通过），且所有可能产 null 的源（`sensor` 字段、`getLink`、`read`、`ubind`/`@unit`）都返回 `Option<T>`。详见 R15。
+
+**类型系统零改动**——这是选 `Option<T>` 而不是 `Nullable<T>` 的关键收益：
+
+| | `Nullable<T>`（原方案） | `Option<T>`（现方案） |
+| --- | --- | --- |
+| `Type` 节点 | 新增一个 sealed 分支 | **不需要**，就是 `Con(Option)` + 类型参数 |
+| `TypeVisitor` / `TypeScheme` / `TypeSolver` / occurs / pretty | 每处加 case | **全部不用改** |
+| 额外规则 | `T ≤ ?T`、`?A ≤ ?B` | **没有**——"`Option<Num>` 不能当 `Num` 用"由普通统一失败保证 |
+| 实现成本 | 横跨五个文件的改动 | 一条注解脱糖 + 一条布局优化 |
+
+**表示：null 即 niche，零 tag**
+
+`Option<T>` 是"一个空变体 + 一个载荷变体"，而 logic 的 `null` 恰好是所有类型都用不到的位模式。于是可以零 tag 表示：
+
+| 值 | 表示 | 构造成本 |
+| --- | --- | --- |
+| `Option.Null` | `null`（`isobj=true, objval=null`） | 0 |
+| `Option.Some(x)` | `x` 本身 | **0 条指令、0 个额外变量** |
+
+判别只有一条：`o === null`。
+
+这是一条**通用规则**，不只对 Option 生效：**任何"恰好一个无载荷变体 + 其它变体都有载荷"的枚举都能拿 null 当 tag**；不满足这个形状的枚举才需要显式 tag 变量。
+
+**代价与陷阱**：
+
+1. **嵌套会塌陷**：`Option<Option<Num>>` 与 `Option<Num>` 表示完全相同，`Some(Null)` 变成 null，与 `Null` 不可分。**R14 已定：直接报错**，不给"强制加 tag"的逃生口——因为逃逸口一开，用户就得自己维护 tag，而那正是 `enum` 的职责。诊断应建议改用带显式 tag 的手写枚举。
+2. `Option<T>` 的 `T` 本身是对象时（`Option<Unit>`），`Some(null)` 与 `Null` 同义——构造处要拒绝 null 实参。
+3. 该优化认的是**形状**不是名字：用户自己写的 `Maybe<T> { Null, Some(T) }` 同样零成本。
+
+**类型表达式文法（D33 / D34）**
+
+```
+typeExpr  := '?' typeAtom | typeAtom
+typeAtom  := IDENT ('<' typeExpr (',' typeExpr)* '>')? | '(' typeExpr ')'
+annotation := ':' typeExpr        // 不再接受 '|'
+```
+
+- **`?` 是任意位置的类型前缀**（D33）：`?Num`、`?Unit`、`Array<?Num>`、`?Array<?Num>` 都合法。
+- **`|` 一律报错**（D34）：`A | B`、`?A | B` 都报"不支持联合类型"，并提示用 `Option<T>` 或 `enum`。这是**语法错误**，在 parser 报，不留给类型检查。
+- 于是 `Expr.TypeAnnotation.types` 在合法代码里**恒为 1 个元素**；保留 `Seq` 只是为了报错恢复（解析完剩余 variant 再丢弃）。
+
+**当前代码状态（v0.15 已落地）**：`typeExpr()` 已抽出，供 `annotation()`、返回值位置与 `generics()` 共用；
+`?T` 直接合成 `Identifier("Option", generics = [T])`（`Option` 是真实的内置类型名，不同于旧实现伪造的 `Null`）；
+`A | B` 在 parser 报 `diag.union-not-supported` 并丢弃多余分支，`Expr.TypeAnnotation.types` 恒为 1 项。
+`generics` 仍是 `Seq<Expr.Identifier>`，所以 `?(Num, Str)`（可空元组）报 `diag.option-arg-not-name`；
+元组类型何时能进泛型实参，与「元组类型本身的归属」一起另议，不在 R12 内。
+
+**`?` 必须带类型原子**：`-> ?` 这种"可空任意"写法不再是合法语法，报 `diag.miss-type`
+（`Null` 已删除，没有"任意可空"这个类型可写）。
 
 **非零判定（`NonZero` 分析）**：三值格 `{非零, 可能为零, 未知}`，默认"未知"。
 
@@ -421,13 +527,14 @@ sealed class HirType {
 2. 简单证明：`abs(x) + 1`、`x * x + 1`、`len(v) + 1`、以及 `if (x !== 0)` 分支内的 `x`；
 3. 其余一律"未知" → `?Num`。
 
-**`?Num` 的消解**（三者都必须显式）：
+**`Option<T>` 的消解**（都必须显式）：
 
-- `a ?? b` → `select dest strictEqual a null b a`（**1 条**）；
-- `if (a === null) { … } else { … }`：`else` 分支里 `a` 收窄为 `Num`（流敏感收窄，只对局部变量）；
-- `a!`（断言非空）→ 直接当 `Num`，**不插检查**，由用户负责。
+- `a ?? b` → `select dest strictEqual a null b a`（**1 条**，见 8.9）；
+- `match a { Option.Some(x) => …, Option.Null => … }` → 比较 + 条件跳转；
+- `if (a === null) { … } else { … }`：`else` 分支里 `a` 收窄为 `T`（流敏感收窄，只对局部变量）；
+- `a!`（断言非空）→ 直接当 `T`，**不插检查**，由用户负责。
 
-**`?Num` 不能隐式参与算术**：`?Num + Num` 是类型错误，必须先消解。这是刻意的——它会让"可能除零"在编译期显形。
+**`Option<T>` 不能隐式参与算术**：`Option<Num> + Num` 是类型错误，必须先消解。这是刻意的——它会让"可能除零"在编译期显形。
 
 **残余风险（必须写进语言文档）**：除数非零**不等于**结果有限——`1e308 / 1e-308` 仍然溢出成 `Inf` → `null`。所以 `Num` 的承诺只是"不会因**除零**为 null"，浮点溢出仍是运行时风险。
 
@@ -605,6 +712,7 @@ class AllocPlan(
 
 - 每个分区 ≤ 1000 条指令。
 - 分区之间只有显式通信边。
+- **分区与通信不区分客户端**（R5 / D36）：产物在所有客户端上完全相同，不存在"给某个客户端多插一条同步"的路径。
 - 处理器私有状态（`@unit`、`ubind` 计数器、缓冲区）**不跨分区共享**；被搬走的函数若依赖它们，必须在协议里显式传递。
 
 **为什么必须独立**：分区是全局优化（换一种切法，所有分区的指令数都变），与单函数后端正交。混进 L4 会让"同一函数在不同分区下有不同的代码"变成不可维护的状态。
@@ -723,7 +831,7 @@ class Budget(
 
 | 语法 | 作用域 | 何时求值 | 备注 |
 | --- | --- | --- | --- |
-| `:` | **类型**（`x: Num`、`x: T?`、`x: A \| B`） | 编译期 | `Expr.TypeAnnotation`（原名 `Expr.Annotation`），是类型标注，不是装饰器 |
+| `:` | **类型**（`x: Num`、`x: ?T`、`x: A \| B`） | 编译期 | `Expr.TypeAnnotation`（原名 `Expr.Annotation`），是类型标注，不是装饰器 |
 | `@` | **白名单全局量**（`@this`、`@pi`、`@mapw`、`@copper`…） | **运行期** | 只暴露 `GlobalVars` 白名单；`LAccess` 的 `@health` 等**不暴露**，改由 API 字段表达（8.8） |
 | `$[...]` / `$![...]` | **属性**（栈深度、目标 profile、inline 提示） | 编译期 | 新增；`$!` 是文件级，`$` 作用于下方元素（8.7） |
 | `#` | 注释 | — | Lexer 已占用（所以属性不能用 `#`） |
@@ -900,6 +1008,12 @@ record := [funcId, env0, env1, ...]
 
 一次远程调用约 6–10 条指令 + 若干 tick 延迟。**所以只能粗粒度切分**（调用整段例程，不能每次循环迭代都远程调用）。这反过来约束了分区算法：只在"粗边界"（函数调用级）切开。
 
+**不区分客户端（R5 / D36）**：分区、通信与同步**一律不建模客户端差异**。逻辑在每个客户端上各自独立执行（1.6），产物只有一份、静态且所有客户端相同，所以"针对某个客户端加一条通信"没有语义落点。由此：
+
+- 分区算法的输入里**没有**"客户端"这个维度，`ProcessorUnit` / `CommEdge` 也不带客户端字段；
+- `@client*`（`@clientName` 等）按 volatile 全局量处理（7.1），**不得**被常量折叠、CSE 或 LICM 提出循环；
+- 需要跨客户端一致的状态，由逻辑自己写进会被同步的建筑，延迟与冲突属于作者的语义责任，编译器不补偿。
+
 ### 8.5 外部链接声明（决策 D3：`extern` 关键字）
 
 `use` 保持只做模块导入（`use a.b`、`use a.*`、`use a.**`、`use a.{x,y}`）。外部链接改用**独立关键字 `extern`**（Q9 已定）：
@@ -987,7 +1101,7 @@ attrItem  := IDENT ('=' constExpr)?
 5. **v1 只支持上表**；扩展属性必须先改本表再写实现，避免语法先于语义冻结。
 6. AST 上属性挂在**元素**上（`Stmt` 增加 `attrs: Seq<Attribute>`），**不引入新语句**；文件级属性挂在 `Stmt.Program` 上。词法上需要新增 `$`（`DOLLAR`），`!` 与 `[` 已有。
 
-**与类型标注的关系**：`Expr.TypeAnnotation` 是**类型标注**（`x: Num` 的 `: Num`，以及 `T?` / `A | B`），属于 8.0 的"类型"域，与属性无关。文档里不再用"注解"一词指代这两者。
+**与类型标注的关系**：`Expr.TypeAnnotation` 是**类型标注**（`x: Num` 的 `: Num`，以及 `?T` / `A | B`），属于 8.0 的"类型"域，与属性无关。文档里不再用"注解"一词指代这两者。
 
 ### 8.8 `@` 命名空间：白名单 + API 封装
 
@@ -1040,9 +1154,118 @@ attrItem  := IDENT ('=' constExpr)?
 
 **字段 → 指令的降级**：`u.health` → `sensor __t u @health`（1 条）。字段读标 `R(ENTITY)`；`@time`/`@tick`/`@client*` 这类走 volatile 标记（7.1）。
 
-**object 字段要带可空性**：`getLink(i)` 越界返回 null、`sensor @type` 取不到返回 null、`unit.target` 可能为空——所以字段类型大量是 `?Unit` / `?Building` / `?Content`。**这正是 `?T` 必须是泛型 `Nullable<T>` 而不是"数字是否可空"标志位的根本原因**（见 R10）。
+**object 字段要带可空性**：`getLink(i)` 越界返回 null、`sensor @type` 取不到返回 null、`unit.target` 可能为空——所以字段类型大量是 `?Unit` / `?Building` / `?Content`（即 `Option<Unit>` 等）。**这正是"可空"必须对任意类型成立、而不能只是"数字可空"标志位的原因**——也是 `Option<T>` 选型的前提。
 
 **不要暴露 `@` 的另一层理由**：`@` 名字里既有 content（`@copper`）又有传感器（`@health`），它们**在同一个运行期命名空间**里。若原样暴露，用户写 `@health` 却想读单位血量时，编译器无法从语法上区分"这是传感器还是 content"，只能靠类型——那还不如直接给字段。
+
+---
+
+### 8.9 可空消解运算符 `??`
+
+**语法**：`a ?? b`，右结合，优先级低于比较、高于赋值。
+
+**语义**：`a: Option<T>`、`b: T` → 结果 `T`。`a` 为 `Option.Null` 时取 `b`，否则取载荷（零 tag 表示下 `Some(x)` 就是 `x` 本身）。
+
+**代码生成（典型情形）**：当 RHS 无需计算时（见下），是一条 `select`，无分支、无新基本块：
+
+```
+select __r strictEqual a null b a
+```
+
+**为什么需要它，而不是只用 `match`**
+
+| 写法 | 生成 | 指令数 |
+| --- | --- | --- |
+| `match a { Some(x) => x, Null => 0 }` | 比较 + 条件跳转 + 汇合 | 2–3 |
+| `unwrapOr(a, 0)` | 调用协议（返回地址 + 跳转） | 3–5 |
+| **`a ?? 0`** | `select` | **1**（无分支） |
+| `if (a === null) 0 else a` | 比较 + 分支 | 2–3 |
+
+`select` 是这个目标机上**唯一的无分支二选一指令**，而 `??` 就是它的直译。热点路径上 1 条 vs 3 条是实打实的差距。
+
+**求值语义与代码生成（R13 已定）**：`??` 默认**短路**（`b` 只在 `a` 为空时求值），与 C# `??`、Kotlin `?:`、Swift `??`、JS `??` 一致。但代码生成取决于 **RHS 是否"无需计算"**：
+
+| RHS 形态 | 生成 | 指令数 |
+| --- | --- | --- |
+| 字面量（数字 / 字符串 / `null` / 颜色） | `select` | 1 |
+| **单个变量**（局部、形参、已算好的临时量） | `select` | 1 |
+| 编译期折叠后的常量表达式 | `select` | 1 |
+| 其它一切：字段读（`sensor`）、下标读（`read`）、函数调用、未折叠的算术 | 比较 + 条件跳转 | 2–3 |
+
+判据是**语法 + 常量折叠**，不做"纯函数"证明。理由：
+
+- `select` **无条件求值两个操作数**，RHS 只要有计算，就会在"其实不需要"的路径上白付一次；
+- 只有"已经在一个变量里 / 本身就是常量"能保证**零额外成本且无副作用**，且这个判据可以纯靠 AST 判定，不需要 effect 分析；
+- 字段读虽然无副作用，但要付一条 `sensor`，所以不在此列。
+
+**`@time` 这类全局量算"单个变量"**：它们本身就是可用的操作数，读它们既不生成指令也没有副作用，所以 `select` 与分支的结果、成本都相同，可以直接走 `select`。真正要排除的是"必须先生成指令才能拿到值"的 RHS。
+
+**限制**
+
+- 只接受 `Option<T> ?? T`；**不做** `Option<T> ?? Option<T>`（那会掩盖"忘了处理空"的错误）；
+- `a ?? b ?? c` 按右结合展开成两条 `select`；
+- RHS 若为 `Option.Null` 属于类型错误（`Option<T>` 不是 `T`）。
+
+**它不是新机制**：`a ?? b` 等价于 `match a { Option.Null => b, Option.Some(x) => x }`，只是把唯一能降到单条指令的形态固化成语法。若不想支持，删掉它对语义没有任何损失，只是热点路径要多付 1–2 条指令。
+
+### 8.10 非空不变式（R15）
+
+`Option<T>` 用 null 当 niche，所以整套可空模型的正确性全押在一条不变式上：
+
+> **非 `Option` 的表达式，运行期不是 null。**
+
+这条不变式要分两级，因为数值和对象的处境根本不同。
+
+#### L1：对象类型必须永不为 null
+
+适用于 `Unit` / `Building` / `Content` / `Str` / struct / enum。
+
+做法是**把所有 null 源都挡进 `Option<T>`**：
+
+| null 源 | 规定 |
+| --- | --- |
+| `sensor` 类字段（`unit.target`、`building.config`、`@type`） | 字段类型写 `Option<T>` |
+| `read`（内存块 / 远端处理器变量） | 返回 `Option<T>` |
+| `getLink(i)` 越界 | `Option<Building>` |
+| `@unit`（未 `ubind`）、`@clientUnit`（无玩家） | `Option<Unit>` |
+| `null` 字面量本身 | 类型是 `Option<α>`，**无法**赋给非 Option 类型 |
+| 未初始化的局部变量 | definite assignment 保证不可读 |
+| 函数落空返回 | 非 Option 返回类型要求**所有路径都 return**（definite return） |
+| `extern` 链接不存在 / 已被摧毁 | **入口处一次性非空断言**（每项 2 条），失败跳错误标签 |
+| 对象数组的未写入槽位 | `Array<T>`（T 为对象）的下标读取返回 `Option<T>` |
+
+三个判断点：
+
+1. **`extern` 不返回 `Option`，而是启动时断言。** 否则每个使用点都要解包，成本远高于一次检查。这也把"链接没连上"从"每处都可能空"变成"入口处一个明确错误"。
+2. **对象数组与数值数组不对称。** 数值数组未写槽是 `0`（合法 `Num`），对象数组未写槽是 null，所以**对象数组读 `Option<T>`、数值数组直接读 `T`**。
+3. **内存块的对象槽初始是数字 0，不是 null。** `MemoryBuild` 把 `objectMemory` 全填 `sentinel`，读出来走 `numberMemory` → `0`。所以对象数组必须在**分配时写满 null**（N 条 `write`），否则会读到类型错乱的 0。这笔成本在 `Array` 初始化里一次付清。
+
+#### L2：数值类型的 null 只来自非有限结果
+
+`Num` / `Int` **做不到**严格非空：`setnum` 会把 `Inf` / `NaN` 归一化成 null，所以**任何浮点溢出都会让数值变成 null**（`1e308 * 10`）。不插检查就消不掉。
+
+已知漏洞（R8，暂不修）：
+
+- 除零已被类型分型挡住（D21）；
+- 溢出无法静态证明（需要区间分析），故保留为运行时风险。
+
+但它的实际影响很小，因为 `num()` 把 null 读成 `0`——**null 在算术里等价于 0**。只在三个地方可观察：
+
+1. `x === null` 为真；
+2. `print x` 显示 `null`；
+3. `Some(x)` 塌陷成 `Null`——语义上可解释为"没有有效值"，属于可接受行为。
+
+#### 执行机制（三个 pass）
+
+| 机制 | 所在 pass | 作用 |
+| --- | --- | --- |
+| 字面量类型 | `TYPE_INFERENCE` | `null : Option<α>`，赋给非 Option 即类型错误 |
+| definite assignment | `DATAFLOW` | `let x: T` 必须先赋值；禁止读未初始化变量 |
+| definite return | `EXHAUSTIVENESS` 或 `DATAFLOW` | 非 Option 返回类型的所有路径必须 `return` |
+
+#### 自检
+
+`$![debug]` 模式下可在 `Some(x)` 处插一条空检查（对象臂 2 条指令：`op add` + `strictEqual`），捕获违反 L1 的代码生成 bug；release 不插。
 
 ---
 
@@ -1152,7 +1375,7 @@ data class CompilerConfig(
 
 ## 11. 决策与待定
 
-### 11.1 已定（本轮）
+### 11.1 已定
 
 | # | 问题 | 结论 |
 | --- | --- | --- |
@@ -1173,14 +1396,50 @@ data class CompilerConfig(
 | R8 | 溢出残余 | 不做数值范围分析；`Num` 的承诺只是"不会因除零为 null"，其余保持运行时性质 |
 | R9 | `LAccess` 暴露方式 | **完全由字段取代 `sensor`**，不留逃生口；字段表必须完整 |
 | R11 | 常量除零 | `1 / 0` 两端是常量时：warning + 折成 `null`（不报错） |
+| R10 | `?Int` 是否独立 | **独立**：`//` 返回 `?Int`；索引与地址**不强制 `Int`**（贴合 `numi()` 截断，零额外指令） |
+| R13 | `??` 的代码生成判据 | **只有 RHS「无需计算」才用 `select`**：字面量 / 单个变量 / 已折叠的常量；其余走分支保短路。判据是语法 + 常量折叠，不做纯函数证明 |
+| R14 | 嵌套 `Option<Option<T>>` | **报错**，不给"强制加 tag"的逃生口；诊断建议改用带显式 tag 的手写枚举 |
+| R15 | 非空不变式 | 采纳 8.10：L1 对象类型可保证、L2 数值类型保留溢出漏洞；靠 definite assignment + definite return |
+| R16 | `Option` 的注册方式 | 采纳：`Option` 注册为 builtin，`null` 的字面量类型为 `Option<α>` |
+| R5 | 分区层是否建模客户端差异 | **不建模**：产物对所有客户端相同，不按客户端拆分区/插通信；`@client*` 只按 volatile 处理 |
 
 ### 11.2 仍待定
 
 | # | 问题 | 为什么还没定 | 阻塞谁 |
 | --- | --- | --- | --- |
 | R3 | 宏的卫生性与跨文件能力 | comptime 先做，但宏能否生成新标识符、能否跨文件 | L1 之前 |
-| R5 | 分区层是否建模"客户端差异" | 1.6 已明确逻辑不同步；但分区后的跨处理器通信是否要区分客户端，未定 | L5 |
-| R10 | `?Int` 是否独立于 `?Num` | `//` 除零同样产 null；是单开可空 Int，还是复用 `?Num`。分析见 6.1 与本次讨论 | L1 |
+
+### 11.3 实现任务（已落地：R12）
+
+`R12 = Option<T> 落地面`，按依赖顺序拆成六步。**状态：1–5 已实现，第 6 步的降级部分随 L3 一起做。**
+
+| # | 文件 | 改动 | 状态 |
+| --- | --- | --- | --- |
+| 1 | `Parser.kt` | 抽出 `typeExpr()`（`?` 前缀 + typeAtom），供 `annotation()`、返回值位置与 `generics()` 共用；`?T` 直接产出 `Identifier("Option", generics = [T])`，不再塞 `Identifier("Null")`；联合记号（`|`）一律报 `diag.union-not-supported` | ✅ |
+| 2 | `BuiltinType.kt` | 删 `Null`；增 `Option`（`Con("Option")`）与 `optionOf(α)`、变体名常量；`TokenType.NULL` 不再映射到 `Null`（返回 `Unknown`，由推断器专门处理） | ✅ |
+| 3 | `Resolver.kt` | prelude 移除 `Null`、注册 `Option`（枚举符号 + `Null`/`Some` 变体 + 变体表）；`x: Null` 报 `diag.null-is-variant` | ✅ |
+| 4 | `TypeInferencer.kt` | `null` 字面量类型 → `Option<α>`；`Option` 的枚举/变体类型由 `registerBuiltinOption` 补齐；`annotationToType` 的 `>1 variant` 分支退化为防御性断言；`?: BuiltinType.Null` fallback → `Unknown`；写出来的嵌套 `Option<Option<T>>` 报 `diag.nested-option` | ✅ |
+| 5 | `Pattern.kt` + `ExhaustivenessChecker.kt` | 新增 `Pattern.Null`：`null` 模式要求被匹配值是 `Option<α>`，并归一化成 `Option.Null` 计入覆盖 | ✅ |
+| 6 | L3 布局 | null-niche 降级：`Option<T>` 的 `Null` → `null`、`Some(x)` → `x`；`Option<Option<T>>` 报错 | 🟡 写出来的嵌套已在第 4 步报错；**降级本身等 L3 存在后实现**（当前代码还没有 MemIR） |
+
+验收：`fn f(x: ?Num) -> ?Num`、`Array<?Unit>`、`match o { null => …, Option.Some(v) => … }` 三条都能编译；`x: Null`、`A | B`、`Option<Option<Num>>` 三条都报错。
+
+对应测试：`mlogix/test/semantics/OptionTest.kt`（验收正反例）＋ `MatchTest`（`null` 模式/穷尽性/不可达）＋ `DiagnosticSpanTest`（`Option` 的 note 无源码声明处时不画 label）。
+
+**实现补充（落地时定下的细节）**
+
+1. **`Option` 在 prelude 的根作用域**：用户再写 `enum Option<T>` 直接报重复定义，不会被静默遮蔽。
+   内置变体符号的位置是零长度 span，所以涉及声明处的 note 只有文字、没有 label（`diag.explicit-type-arg-count.note`）。
+2. **`null` 模式是独立 AST 节点**（`Pattern.Null`），不是伪造的 `Pattern.Variant`：
+   它与 `Option.Null` 归一化成同一个构造器，因此两者能互相判重（后者报不可达），
+   而裸标识符 `Null` 仍是绑定（会触发 `diag.binding-named-like-variant`）。
+3. **嵌套 `Option` 只查写出来的类型**：`Option<Option<Num>>`、`?Option<Num>`、`Option<?Num>` 都在
+   `namedTypeApp` 里报错；通过类型变量间接嵌套（`Option<T>` 的 `T` 后来解成 `Option<Int>`）暂不查，
+   等 L3 的降级阶段统一拒绝。
+4. **未绑定类型变量的显示**：面向用户的诊断用 `Type.prettyUser()`，把 `Var(3)` 渲染成 `α`
+   （例如 `set n : Num = null` → 「实际 `Option<α>`」）；符号表转储仍用 `pretty()` 保留下标。
+5. **`?(Num, Str)`**：`Expr.Identifier.generics` 只装标识符，可空元组装不进去，报 `diag.option-arg-not-name`。
+   元组类型进泛型实参是独立议题（与 `Array<(Num, Str)>` 同一个洞）。
 
 ---
 
@@ -1288,6 +1547,17 @@ data class CompilerConfig(
 | D23 | `LAccess` 不暴露，封装成对象字段（API） | ✅ 已定 | 类型化、可发现、与游戏命名解耦 |
 | D24 | `@ctrl*` 与 `@color*` 不暴露；`@status-*`、`@*Count` 暴露 | ✅ 已定 | 控制器走 `Controller` 枚举；颜色已有 `0%` 字面量 |
 | D25 | 字段访问**完全取代** `sensor`，不留逃生口 | ✅ 已定 | 保留后门 = 字段表永远停在"常用集" |
+| D26 | 不做通用联合；可空用泛型枚举 `Option<T>`（`Null`/`Some`），null 作 niche 零 tag | ✅ 已定 | 运行时无 typeof，两个对象变体不可判别；`Option<T>` 让类型系统零改动 |
+| D27 | `??` 作为 `Option` 的消解语法糖，降为单条 `select` | 🟡 提案待确认 | 目标机唯一的无分支二选一指令 |
+| D28 | 删除 `Null` 类型；`null` 的类型为 `Option<α>`；变体**保留 `Null`** | ✅ 已定 | 与值 `null` 同词，用户只需记一个词；顺带消灭 `null == 0` |
+| D29 | `extern` 链接用**入口处一次性非空断言**，而不是返回 `Option` | ✅ 已定 | 每项 2 条 vs 每个使用点解包；把"没连上"变成入口的明确错误 |
+| D30 | 对象数组读 `Option<T>`、数值数组直接读 `T` | ✅ 已定 | 数值未写槽是合法的 0，对象未写槽是 null |
+| D31 | `??` 只在 RHS「无需计算」时降到 `select`；否则走分支保短路 | ✅ 已定 | `select` 无条件求值两侧；判据用语法 + 常量折叠即可 |
+| D32 | 嵌套 `Option<Option<T>>` 直接报错 | ✅ 已定 | null-niche 会塌陷；给逃生口等于让用户自己维护 tag |
+| D33 | `?` 是任意位置的类型前缀（`Array<?Num>` 合法） | ✅ 已定 | `?` 只是 `Option<T>` 的糖，没有理由在嵌套位置失效 |
+| D34 | 联合类型 `A \| B` 一律报错（语法错误，parser 报） | ✅ 已定 | 语言暂不支持；早报比留到类型检查更好 |
+| D35 | `?T` 与 `T` 的 null-niche 降级在 L3 落地，类型系统不新增节点 | ✅ 已定 | `Option<T>` 复用泛型枚举机制 |
+| D36 | 分区层**不区分客户端**：产物对所有客户端相同，不按客户端拆分区/插通信 | ✅ 已定 | 逻辑本就各客户端独立执行，产物静态且唯一；`@client*` 走 volatile 即可 |
 
 ---
 
@@ -1357,7 +1627,7 @@ data class CompilerConfig(
 3. **修正 6.1 的折叠规则**：`x - x → 0`、`x * 0 → 0` 其实合法；真正非法的是恒等式（`x + 0 → x` 等）与 `x / x → 1`。
 4. 新增 **8.0 三套语法域**，明确 `:` / `@` / `pragma` / `#` 分属不同域。
 5. 新增 **8.7 编译期指令（`pragma`）**，替换原先的 `@depth` 写法（D20）。
-6. `Expr.Annotation`（v0.5 已改名 `Expr.TypeAnnotation`）明确为**类型/联合/可空标注**（`x: T?`、`x: A | B`），不是装饰器。
+6. `Expr.Annotation`（v0.5 已改名 `Expr.TypeAnnotation`）明确为**类型/联合/可空标注**（`x: ?T`、`x: A | B`），不是装饰器。
 7. 字符串限制为**编译期常量拼接**（D19）。
 
 ### v0.5 修正（对 v0.4）
@@ -1374,3 +1644,73 @@ data class CompilerConfig(
 2. **R9 定为"字段完全取代 `sensor`"**（D25），并补上"字段表必须完整"的代价说明。
 3. 明确 object 字段大量是 `?Unit` / `?Building` / `?Content` —— 这也是 `?T` 必须是泛型 `Nullable<T>` 的理由。
 4. R7 / R8 / R11 移入已定；11.2 只剩 R3（宏）、R5（分区客户端差异）、R10（`?Int`）。
+
+### v0.7 修正（对 v0.6）
+
+1. **R10 定案**：`//` 返回 `?Int`（除数可证非零时 `Int`）；**索引与地址不强制 `Int`**——目标机本来就 `numi()` 截断，强制只会多出 `op floor`。
+2. **联合类型重新评估**（D26）：运行时 tag 只有 `isobj` 一位（数字 vs 对象），且语言没有 typeof 指令 → 两个对象变体**不可判别**。因此不做通用联合：`?T` 走专用 `Nullable<T>`，多分支用 `enum`。
+3. 补充 `isNumber(x) ≡ strictEqual(x, x + 0)` 的 2 指令 idiom，作为将来"受限联合 `Num | T`"的实现依据。
+4. 记录现状：`?Num` 当前会报 `diag.union-not-supported`，落地前需先把 `Null | T` 形状归一化为 `Nullable<T>`。
+5. 新增 R12（`Nullable<T>` 的落地面）、R13（两变体枚举 → `?T` 的识别规则）。
+
+### v0.8 修正（对 v0.7）
+
+1. **可空类型改为泛型枚举 `Option<T> { Null, Some(T) }`**（D26 改写）。`?T` 与 `Null | T` 都是 `Option<T>` 的糖。
+2. 由此**类型系统零改动**：不再需要新增 `Nullable` 节点，也不需要 `T ≤ ?T` 之类的规则；`Option<Num>` 不能当 `Num` 用由普通统一失败保证。
+3. 新增 **null-niche 通用规则**：任何"一个无载荷变体 + 其余都有载荷"的枚举都能用 null 当 tag，`Some(x)` 零指令、零额外变量。
+4. 新增 **8.9 `??` 运算符**（D27，提案）：`Option<T> ?? T → T`，降为单条 `select`；记录短路/急求值两种代码生成与四条限制。
+5. R12 缩小为"脱糖 + niche 降级"，新增 R13（`??` 短路判定）、R14（嵌套 Option 塌陷）。
+
+### v0.9 修正（对 v0.8）
+
+1. **四个 `Null` 收敛成一个**（D28）：
+   - 删除 `Null` **类型**（`BuiltinType.Null`、prelude 注册、`x: Null`）；
+   - `null` 字面量的类型改为 `Option<α>`；
+   - 变体定名 **`None`**（`Option.None`），不再叫 `Option.Null`（**v0.10 已改回 `Null`**）；
+   - parser 的 `?T` 直接脱糖为 `Option<T>`，不再合成名为 `Null` 的标识符。
+2. 顺带关洞：`x === null` 现在要求 `x: Option<T>`，于是 `Num === null`、`0 == null` 都是类型错误。
+3. 新增 R15（非 Option 类型的非空不变式，需要 definite assignment）、R16（`Option` 需注册为 builtin，因为 `null` 的类型依赖它）。
+
+### v0.10 修正（对 v0.9）
+
+1. **变体名改回 `Null`**（D28 修订）：与值 `null` 同词，用户不必记"变体叫 `None`、值叫 `null`"两套词汇。**`Null` 类型仍然是删除的**——只有"类型 `Null`"这一个角色被去掉。
+2. 补充 B 方案的硬约束：`null` 与 `Option.Null` 是**同一个构造子**，`null` 在 HIR 脱糖为 `Option.Null`；`match` 的 `null` 模式要计入穷尽性覆盖；`x: Null` 的报错必须指向 `Option<T>`。
+
+### v0.11 修正（对 v0.10）
+
+1. 新增 **8.10 非空不变式（R15）**：
+   - **L1 对象类型**：把所有 null 源（sensor 字段、`read`、`getLink`、`@unit`/`@clientUnit`、未初始化变量、落空返回、`extern`、对象数组槽）挡进 `Option<T>`；
+   - **L2 数值类型**：溢出仍会产 null，无法消除，但 `num()` 的归一化让它在算术里等价于 0；
+   - 三个执行机制：字面量类型、definite assignment、definite return。
+2. **D29**：`extern` 用入口处非空断言（2 条/项），而不是把每个使用点变成 `Option`。
+3. **D30**：对象数组与数值数组的读类型不对称（`Option<T>` vs `T`）；并记录内存块对象槽初始是数字 0、必须分配时写满 null。
+4. 记录 `$![debug]` 下 `Some(x)` 的空自检（2 条指令）。
+
+### v0.12 修正（对 v0.11）
+
+1. **R13 定案**（D31）：`??` 只在 RHS「无需计算」时降到 `select`——字面量、单个变量、已折叠的常量；其余（字段读、下标读、调用、未折叠算术、volatile 全局量）走分支保短路。补了一张判定表与三条理由。
+2. **R14 定案**（D32）：`Option<Option<T>>` 直接报错，不提供"强制加 tag"的逃生口。
+3. R15 / R16 从"待定"移入"已定"；11.2 现在只剩 R3（宏）、R5（分区客户端差异）、R12（`Option` 落地面）。
+
+### v0.13 修正（对 v0.12）
+
+1. **可空语法统一为前缀 `?T`**。文档此前写成 `T?` 是错的——现有 parser 的 `anonymousEnum()` 一进来就 `check(QUESTION_MARK)`，本来就是前缀。
+2. 记录 parser 的现状：`?` 只允许出现在**标注开头**，所以 `Array<?Num>` 目前解析不了。要么补类型参数位置的 `?`，要么规定只能写 `Array<Option<Num>>`（并入 R12 待定）。
+3. R12 标记为已认可（含上述子项）。
+
+### v0.14 修正（对 v0.13）
+
+1. **D33**：`?` 下沉为**任意位置**的类型前缀，`Array<?Num>`、`?Array<?Num>` 都合法；类型表达式文法写成 `typeExpr := '?' typeAtom | typeAtom`。
+2. **D34**：联合类型 `A | B` / `?A | B` 一律**报错**，且在 **parser** 就报（不再留到 `annotationToType`）；`Expr.TypeAnnotation.types` 在合法代码里恒为 1 个元素，保留 `Seq` 只为报错恢复。
+3. **D35**：null-niche 降级明确落在 L3，类型系统不新增节点。
+4. R12 从"待定"转为 **11.3 实现任务**，拆成六步（Parser → BuiltinType → Resolver → TypeInferencer → Exhaustiveness → L3），并给了三条正例 / 三条反例的验收标准。
+5. 11.2 现在只剩 **R3（宏）** 与 **R5（分区客户端差异）** 两条真待定项。
+
+### v0.15 修正（对 v0.14）
+
+1. **R5 定案（D36）**：分区层**不建模客户端差异**——产物只有一份、静态且所有客户端相同，不为"某客户端看到另一状态"拆分区或生成协议；`@client*` 按 volatile 处理（1.6 / 6.5 / 8.4 / 11.1）。
+2. 11.2 只剩 R3（宏）；2.3 的"仍待细化"同步收敛。
+3. **11.3 的 R12 前五步已落地**（Parser / BuiltinType / Resolver / TypeInferencer / Exhaustiveness），
+   第六步的 L3 null-niche 降级随 L3 一起做；落地时定下的细节见 11.3 末尾的「实现补充」。
+4. 明确 `?` 必须带类型原子：`?` 后面不是类型名时报错（不再接受 `-> ?` 这种"可空任意"写法）；
+   联合类型 `A | B` 在 **parser** 报错（D34），`Expr.TypeAnnotation.types` 在合法代码里恒为 1 项。
