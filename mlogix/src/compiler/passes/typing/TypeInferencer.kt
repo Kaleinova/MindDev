@@ -105,6 +105,10 @@ class TypeInferencer(val context: CompilerContext) {
         structTypeParamVars.clear()
         matchCoverages.clear()
 
+        // 内置 `Option<T>` 的变体类型需要一个新鲜类型变量，只有求解器能创建；
+        // Resolver 只登记了枚举/变体的**结构**（见 `Resolver.registerBuiltinOption`），这里补类型。
+        registerBuiltinOption(result)
+
         // walk AST and collect constraints
         analyzeStmt(result.ast)
 
@@ -149,6 +153,48 @@ class TypeInferencer(val context: CompilerContext) {
             if (final is Type.Var) continue
             symbol.type = final
             symbol.values.put("final", final)
+        }
+    }
+
+    /**
+     * 内置可空枚举 `Option<T> { Null, Some(T) }` 的类型登记（D26 / R16）。
+     *
+     * 与 [analyzeEnumStmt] 做的是同一件事，只是没有 AST 可走：Resolver 已把枚举符号、
+     * 变体表与变体符号登记好（结构），这里补上类型：
+     * - 枚举类型 `Option<α>`；
+     * - `Null` 是单元变体，类型就是 `Option<α>`；
+     * - `Some` 是 `(α) -> Option<α>`，类型方案量化 `α`，每个访问点实例化成独立的变量
+     *   （`Option.Some(1)` 与 `Option.Some("s")` 互不污染）。
+     *
+     * 同时登记进 [enumSymbols]，让穷尽性检查能按名字 `Option` 反查变体表。
+     * 用户自己再写 `enum Option` 会在 Resolver 报重复定义（prelude 已经有它）。
+     */
+    private fun registerBuiltinOption(result: ResolutionResult) {
+        val optionDefId = result.rootScope.lookup(BuiltinType.Option.name) ?: return
+        val optionSymbol = symbolTable.get(optionDefId) ?: return
+
+        val payloadVar = solver.freshVar()
+        val optionType = BuiltinType.optionOf(payloadVar)
+        optionSymbol.type = optionType
+        enumSymbols.put(optionSymbol.name, optionSymbol)
+        // 诊断用：`Option<Int, Str>` 的 note 要能说明它声明了 1 个类型参数 `T`
+        declaredTypeParamNames.put(optionSymbol.id, Seq.with("T"))
+
+        val variants = optionSymbol.values.get(Symbol.ENUM_VARIANTS_KEY) as? EnumVariants ?: return
+        for (variantName in variants.names()) {
+            val variantSymbol = variants.get(variantName)?.let { symbolTable.get(it) } ?: continue
+            val isPayloadVariant = variantName == BuiltinType.OPTION_SOME_VARIANT
+            val payloadTypes = Seq<Type>(1)
+            if (isPayloadVariant) payloadTypes.add(payloadVar)
+            val variantType: Type =
+                if (payloadTypes.isEmpty) optionType else Type.Func(payloadTypes, optionType)
+            val payloadNames = Seq<String>(payloadTypes.size)
+            for (i in 0 until payloadTypes.size) payloadNames.add("")
+            val payloadOrigins = Seq<TypeOrigin>(payloadTypes.size)
+
+            variantSymbol.type = variantType
+            variantSymbol.typeScheme = TypeScheme(Seq.with(payloadVar), variantType)
+            variantSymbol.values.put(Symbol.VARIANT_PAYLOAD_KEY, VariantPayload(payloadNames, payloadOrigins))
         }
     }
 
@@ -224,12 +270,28 @@ class TypeInferencer(val context: CompilerContext) {
      * 模式与被匹配类型的一致性检查（双向检查的「模式侧」）：
      * - `_`：什么都不绑定；
      * - 绑定：把被匹配类型直接写进新符号（绑定必然匹配，不产生约束）；
-     * - 变体模式：变体所属枚举必须等于被匹配类型（`match 1 { Option.None -> }` 在此报错），
+     * - `null`：匹配 `Option.Null`，要求被匹配类型是 `Option<α>`（α 新鲜，由被匹配值约束）；
+     * - 变体模式：变体所属枚举必须等于被匹配类型（`match 1 { Option.Null -> }` 在此报错），
      *   载荷数量必须相符，载荷模式递归检查（声明方 label 用载荷字段的位置与来源）。
      */
     private fun checkPattern(pattern: Pattern, expected: ExpectedType, declSpan: Span?) {
         when (pattern) {
             is Pattern.Wildcard -> Unit
+
+            is Pattern.Null -> {
+                // `null` 是 `Option.Null` 的惯用拼写：约束被匹配值必须是 `Option<α>`。
+                // 于是 `match 1 { null => }` 会被类型检查挡住，而不是静默不匹配。
+                constraints.add(
+                    Constraint.Equal(
+                        BuiltinType.optionOf(solver.freshVar()),
+                        expected.type,
+                        pattern.span,
+                        declSpan,
+                        null,
+                        expected.origin,
+                    )
+                )
+            }
 
             is Pattern.Binding -> {
                 pattern.name.defId?.let { defId ->
@@ -385,7 +447,9 @@ class TypeInferencer(val context: CompilerContext) {
                 val exprR = stmt.expr?.let { inferExpr(it, context.push) }
                 exprR?.let { constraints.addAll(it.constraints) }
                 if (exprR == null || !exprR.expectedHandled) {
-                    val returnType = exprR?.type ?: BuiltinType.Null
+                    // 落空返回（`return` 不带值）没有可推断的类型：交给上下文约束去比较，
+                    // 别用某个具体类型占位（`Null` 已删除，`Option<α>` 会把落空返回误判成"可选值"）。
+                    val returnType = exprR?.type ?: BuiltinType.Unknown
                     // t1=实际返回类型(使用方)，t2=函数声明返回类型(声明方)，
                     // declPos=返回类型注解处（无注解时为函数名位置）
                     constraints.add(
@@ -1172,9 +1236,10 @@ class TypeInferencer(val context: CompilerContext) {
         val owner = ownerDefId?.let { symbolTable.get(it) } ?: return
         val names = declaredTypeParamNames.get(owner.id) ?: return
         val namesText = names.joinToString(", ") { "`$it`" }
-        diagnostic
+        val noted = diagnostic
             .note(bundle.format("diag.explicit-type-arg-count.note", owner.name, declaredCount, namesText))
-            .label(owner.span, "")
+        // 内置类型（`Option`）没有源码声明处：只有文字说明，不画一条指不到任何字符的 label
+        if (owner.span.len > 0) noted.label(owner.span, "")
     }
 
     // ========== 结构体成员（构造 / 字段 / 方法） ==========
@@ -1806,7 +1871,15 @@ class TypeInferencer(val context: CompilerContext) {
 
         return when (expr) {
             is Expr.Literal -> {
-                val result = InferResult(BuiltinType.toType(expr.token.type), Seq(0), TypeOrigin(expr.span))
+                // `null` 就是 `Option.Null` 的惯用拼写（D28）：类型是 `Option<α>`，α 新鲜，
+                // 由上下文约束（`set x : Option<Num> = null` 把它定成 Num）。
+                // 因此它**不能**参与算术，也不会再出现「`null == 0` 为真」这类类型洞。
+                val type = if (expr.token.type == TokenType.NULL) {
+                    BuiltinType.optionOf(solver.freshVar())
+                } else {
+                    BuiltinType.toType(expr.token.type)
+                }
+                val result = InferResult(type, Seq(0), TypeOrigin(expr.span))
                 if (expected == null) result else withExpectedCheck(result, expected, expr.span)
             }
 
@@ -2051,22 +2124,17 @@ class TypeInferencer(val context: CompilerContext) {
      *   本方法**不做任何名字解析**，只查 [SymbolTable] 完成「注解表达式 → Type」的转换；
      * - 生成的 [Constraint.Equal] 由 [TypeSolver] 统一求解。
      *
-     * 当前限制：注解语法是匿名枚举（多个枚举值，如 `Int | Str`、`?(Num Str)`），
-     * 而类型系统尚未引入联合/枚举类型，因此：
-     * - 单一枚举值（`a: Int`、`r: (Num, Str)`）→ 正常转换为 [Type]；
-     * - 多个枚举值 → 报「暂不支持」错误并返回 [Type.Dummy]（抑制级联错误）。
+     * 当前限制：注解语法是**单一类型表达式**（`a: Int`、`r: (Num, Str)`、`x: ?Num`）；
+     * 联合类型 `A | B` 已在 parser 报错（D34），因此 [Expr.TypeAnnotation.types] 在合法代码里恒为
+     * 1 个元素——这里对长度做防御性断言，不重复报同一条错。
      *
-     * @param typeAnnotation 形参/返回值的 `Expr.TypeAnnotation` 节点（内部注解即枚举值列表）
+     * @param typeAnnotation 形参/返回值的 `Expr.TypeAnnotation` 节点（内部注解即类型表达式列表）
      * @return 注解对应的类型；无注解/无法转换时返回相应占位类型
      */
     private fun annotationToType(typeAnnotation: Expr.TypeAnnotation): Type {
         val variants = typeAnnotation.types
         if (variants.isEmpty) return BuiltinType.Unknown
-        if (variants.size > 1) {
-            error(bundle.get("diag.union-not-supported"))
-                .label(typeAnnotation, bundle.get("diag.union-not-supported.help"))
-            return Type.Dummy
-        }
+        if (variants.size != 1) return Type.Dummy
         return variantToType(variants[0])
     }
 
@@ -2266,7 +2334,22 @@ class TypeInferencer(val context: CompilerContext) {
             labelExtraTypeArgs(diagnostic, writtenArgs, declaredCount)
             return Type.Dummy
         }
+        // `Option<Option<T>>`（含 `?Option<T>` / `Option<?T>`）直接报错（D32）：
+        // null-niche 表示下 `Some(Null)` 与 `Null` 不可分，语义会静默塌陷。
+        // 只检查**直接嵌套**：`Option<Array<Option<T>>>` 里的内层 Option 位于对象载荷中，不塌陷。
+        if (symbol.name == BuiltinType.Option.name && argTypes.any { isOptionApp(it) }) {
+            error(bundle.get("diag.nested-option"))
+                .label(at, bundle.get("diag.nested-option.help"))
+            return Type.Dummy
+        }
         return Type.App(Type.Con(symbol.name), argTypes)
+    }
+
+    /** [type] 是否就是 `Option<...>`（`App(Option, args)` 或裸 `Con(Option)`） */
+    private fun isOptionApp(type: Type): Boolean = when (type) {
+        is Type.App -> type.con == BuiltinType.Option
+        is Type.Con -> type == BuiltinType.Option
+        else -> false
     }
 
     /**

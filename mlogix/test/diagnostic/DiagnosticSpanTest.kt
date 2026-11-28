@@ -26,45 +26,62 @@ class DiagnosticSpanTest : CompilerTestBase() {
 
     @Test
     fun `enum type argument count mismatch labels the type expression and notes the declaration`() {
+        // 用**用户声明的**泛型枚举：内置 `Option` 没有源码声明处，note 不应画 label
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
+            enum Pair<T> {
+                Lone
+                Both(T)
             }
-            set a = Option<Int, Str>.Some(1)
+            set a = Pair<Int, Str>.Both(1)
             """.trimIndent()
         )
         assertEquals(1, context.diagHandler.errorNum())
         val error = context.diagHandler.errors[0]
-        // label 只圈住写出类型实参的 `Option<Int, Str>`，不含 `.Some`
-        assertEquals("Option<Int, Str>", textOf(source, error.labels[0].span), "使用方 label")
+        // label 只圈住写出类型实参的 `Pair<Int, Str>`，不含 `.Both`
+        assertEquals("Pair<Int, Str>", textOf(source, error.labels[0].span), "使用方 label")
 
         // note 指向泛型定义处，并说明声明了几个什么类型参数
         val note = error.suggestions[0] as Diagnostic.Note
         assertEquals(
+            I18N.bundle.format("diag.explicit-type-arg-count.note", "Pair", 1, "`T`"),
+            note.text,
+        )
+        assertEquals("Pair", textOf(source, note.labels[0].span), "note 应指向枚举名")
+    }
+
+    @Test
+    fun `builtin option arity note carries no declaration label`() {
+        analyzeSource(
+            """
+            set a = Option<Int, Str>.Some(1)
+            """.trimIndent()
+        )
+        assertEquals(1, context.diagHandler.errorNum())
+        val note = context.diagHandler.errors[0].suggestions[0] as Diagnostic.Note
+        assertEquals(
             I18N.bundle.format("diag.explicit-type-arg-count.note", "Option", 1, "`T`"),
             note.text,
         )
-        assertEquals("Option", textOf(source, note.labels[0].span), "note 应指向枚举名")
+        assertEquals(0, note.labels.size, "内置类型没有源码声明处，note 不应带 label")
     }
 
     @Test
     fun `extra type arguments are labeled and offered for removal`() {
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
+            enum Pair<T> {
+                Lone
+                Both(T)
             }
-            set a = Option<Int, Str>.Some(1)
+            set a = Pair<Int, Str>.Both(1)
             """.trimIndent()
         )
         assertEquals(1, context.diagHandler.errorNum())
         val error = context.diagHandler.errors[0]
         // 主 label 圈类型表达式；次级 label 指出具体哪个实参多余（与主 label 重叠，由渲染器分行画出）
         assertEquals(2, error.labels.size)
-        assertEquals("Option<Int, Str>", textOf(source, error.labels[0].span))
+        assertEquals("Pair<Int, Str>", textOf(source, error.labels[0].span))
         assertEquals("Str", textOf(source, error.labels[1].span), "只有 `Str` 是多余的")
         assertEquals(I18N.bundle.get("diag.explicit-type-arg-count.extra"), error.labels[1].text)
 
@@ -102,10 +119,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
     fun `declared generic enum payload mismatch points at the type argument`() {
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             fn unwrap(x: Option<Int>) -> Int { return 0 }
             set r = unwrap(Option.Some("s"))
             """.trimIndent()
@@ -119,14 +132,15 @@ class DiagnosticSpanTest : CompilerTestBase() {
 
     @Test
     fun `nested generic payload mismatch descends to the innermost write`() {
+        // 用两层自定义泛型枚举：`Option<Option<T>>` 已被禁止（D32）
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
+            enum Box<T> {
+                Empty
+                Full(T)
             }
-            fn unwrap(x: Option<Option<Int>>) -> Int { return 0 }
-            set r = unwrap(Option.Some(Option.Some("s")))
+            fn unwrap(x: Box<Box<Int>>) -> Int { return 0 }
+            set r = unwrap(Box.Full(Box.Full("s")))
             """.trimIndent()
         )
         assertLabels(source, "\"s\"", "Int")
@@ -137,10 +151,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 泛型函数的形参类型可能不是类型变量（`x: Option<Int>`），来源按下标登记才能覆盖
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             fn f<U>(x: Option<Int>, y: U) -> U { return y }
             set r = f(Option.Some("s"), 1)
             """.trimIndent()
@@ -216,10 +226,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 数组元素期望 → 变体构造器采用期望的枚举类型 → 载荷期望：三层下推落到 `"s"`
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a : Array<Option<Int>> = {Option.Some("s")}
             """.trimIndent()
         )
@@ -230,10 +236,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
     fun `return value is checked in place`() {
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             fn f() -> r : Option<Int> { return Option.Some("s") }
             """.trimIndent()
         )
@@ -245,10 +247,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 泛型函数的 `T` 跨调用点共享：期望类型绝不能下推，否则两次调用会互相污染
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             fn pick<T>(x: Option<T>, fallback: T) -> r : T { return fallback }
             set a = pick(Option.Some(1), 2)
             set b = pick(Option.Some("s"), "t")
@@ -262,10 +260,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 表达式（二元运算）不消费期望类型：必须退回粗约束，否则会漏检
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a : Option<Int> = Option.Some(1 + 2.0)
             """.trimIndent()
         )
@@ -304,10 +298,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
     fun `set annotation with a generic enum narrows to the type argument`() {
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a : Option<Int> = Option.Some("s")
             """.trimIndent()
         )
@@ -340,24 +330,25 @@ class DiagnosticSpanTest : CompilerTestBase() {
 
     @Test
     fun `enum type argument count in annotation also labels the extra argument`() {
-        // 注解位置（`x: Option<Int, Str>`）与 turbofish 位置（`Option<Int, Str>.Some`）是同一类错误
+        // 注解位置（`x: Pair<Int, Str>`）与 turbofish 位置（`Pair<Int, Str>.Both`）是同一类错误
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
+            enum Pair<T> {
+                Lone
+                Both(T)
             }
-            fn f(x: Option<Int, Str>) -> r : Int { return 0 }
+            fn f(x: Pair<Int, Str>) -> r : Int { return 0 }
             """.trimIndent()
         )
         assertEquals(1, context.diagHandler.errorNum())
         val error = context.diagHandler.errors[0]
-        assertEquals("Option<Int, Str>", textOf(source, error.labels[0].span), "主 label 圈类型表达式")
+        assertEquals("Pair<Int, Str>", textOf(source, error.labels[0].span), "主 label 圈类型表达式")
         assertEquals("Str", textOf(source, error.labels[1].span), "次级 label 指出多余的实参")
         assertEquals(I18N.bundle.get("diag.explicit-type-arg-count.extra"), error.labels[1].text)
 
         // note 指向声明处；help 是可应用的删除建议
         val note = error.suggestions[0] as Diagnostic.Note
-        assertEquals("Option", textOf(source, note.labels[0].span))
+        assertEquals("Pair", textOf(source, note.labels[0].span))
         val help = error.suggestions[1] as Diagnostic.Help
         assertEquals("Str", textOf(source, help.labels[0].span))
     }
@@ -369,10 +360,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 裸 `Option` 注解没有类型实参可指：声明方退化为 `Option` 本身，绝不报错或变宽
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             enum Other {
                 Blue
             }
@@ -391,10 +378,6 @@ class DiagnosticSpanTest : CompilerTestBase() {
         // 使用方仍因实参自身的来源树而下钻到 `"s"`
         val source = analyzeSource(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             fn unwrap(x: Option<Int>) -> Int { return 0 }
             set g = unwrap
             set r = g(Option.Some("s"))

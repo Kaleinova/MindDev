@@ -210,7 +210,6 @@ class ParserRecoveryTest : CompilerTestBase() {
         val source = """
             use a.{b, c}
             struct Point { x: Num, y: Num = 0 }
-            enum Option<T> { None, Some(T) }
             fn outer(p: Point) -> r : Num {
                 set arr = {1, 2, 3}
                 set empty = {}

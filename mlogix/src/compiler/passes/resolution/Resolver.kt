@@ -26,8 +26,8 @@ import mlogix.util.I18N.bundle
  * - 输出 [ResolutionResult]（作用域树 + 符号表），类型推断据此按 `DefId` 查表，
  *   不再出现 `Map<String, Type>` 式的按名查询。
  *
- * 内置类型（Int/Num/Str/Bool/Null/Array/Fn/Ref）预置进全局作用域（prelude），
- * 因此类型注解里的名字也能被解析。
+ * 内置类型（Int/Num/Str/Bool/Option/Array/Fn/Ref）预置进全局作用域（prelude），
+ * 因此类型注解里的名字也能被解析；`Option` 连同它的两个变体一起登记（见 [registerBuiltinOption]）。
  */
 class Resolver(private val context: CompilerContext) {
     private lateinit var sourceFile: SourceFile
@@ -56,11 +56,39 @@ class Resolver(private val context: CompilerContext) {
     private fun registerBuiltins(scope: Scope) {
         val builtins = Seq.with(
             BuiltinType.Num, BuiltinType.Int, BuiltinType.Str, BuiltinType.Bool,
-            BuiltinType.Null, BuiltinType.Array, BuiltinType.Fn, BuiltinType.Ref,
+            BuiltinType.Array, BuiltinType.Fn, BuiltinType.Ref,
         )
         for (type in builtins) {
             val symbol = symbolTable.declare(type.name, type, Span(sourceFile.index, 0, 0))
             scope.bind(type.name, symbol.id)
+        }
+        registerBuiltinOption(scope)
+    }
+
+    /**
+     * 内置可空枚举 `Option<T> { Null, Some(T) }`（D26 / R16）。
+     *
+     * 只登记**结构**（枚举符号 + 变体表 + 变体符号）：变体载荷的类型需要一个新鲜的类型变量，
+     * 只有 [mlogix.compiler.passes.typing.TypeInferencer] 的求解器能创建，所以类型留到
+     * `TYPE_INFERENCE` 的首步填（`TypeInferencer.registerBuiltinOption`）。
+     *
+     * 变体名与用户枚举一致地**不进作用域**：只能写 `Option.Null` / `Option.Some(x)`，
+     * 裸写 `Some`/`Null` 不会解析成变体（`Null` 作为类型名会给出一条专门的诊断，见
+     * [resolveAnnotationNames]）。
+     */
+    private fun registerBuiltinOption(scope: Scope) {
+        val span = Span(sourceFile.index, 0, 0)
+        val optionSymbol = symbolTable.declare(BuiltinType.Option.name, BuiltinType.Unknown, span)
+        scope.bind(BuiltinType.Option.name, optionSymbol.id)
+        optionSymbol.values.put(Symbol.ENUM_KEY, true)
+        optionSymbol.values.put(Symbol.ENUM_TYPE_PARAM_COUNT_KEY, 1)
+        val variants = EnumVariants()
+        optionSymbol.values.put(Symbol.ENUM_VARIANTS_KEY, variants)
+
+        for (variantName in BuiltinType.optionVariants()) {
+            val variantSymbol = symbolTable.declare(variantName, BuiltinType.Unknown, span)
+            variantSymbol.values.put(Symbol.ENUM_VARIANT_KEY, true)
+            variants.put(variantName, variantSymbol.id)
         }
     }
 
@@ -371,6 +399,9 @@ class Resolver(private val context: CompilerContext) {
     private fun resolvePattern(pattern: Pattern, scope: Scope) {
         when (pattern) {
             is Pattern.Wildcard -> Unit
+
+            // `null` 是 `Option.Null` 的惯用拼写（D28），不是名字，没有可解析的符号
+            is Pattern.Null -> Unit
 
             is Pattern.Binding -> {
                 val name = (pattern.name.token.literal as? String) ?: pattern.name.token.type.toString()
@@ -853,8 +884,15 @@ class Resolver(private val context: CompilerContext) {
                 val name = (expr.token.literal as? String) ?: expr.token.type.toString()
                 val defId = scope.lookup(name)
                 if (defId == null) {
-                    error(bundle.format("diag.undeclared-type-name", name))
-                        .label(expr.token, bundle.get("diag.undeclared-type-name.help"))
+                    // `Null` 不再是类型（D28）：它只是 `Option` 的无值变体。
+                    // 直接按「未声明的类型名」报会让用户去翻语言手册，这里指名道姓。
+                    if (name == BuiltinType.OPTION_NULL_VARIANT) {
+                        error(bundle.get("diag.null-is-variant"))
+                            .label(expr.token, bundle.get("diag.null-is-variant.help"))
+                    } else {
+                        error(bundle.format("diag.undeclared-type-name", name))
+                            .label(expr.token, bundle.get("diag.undeclared-type-name.help"))
+                    }
                 } else {
                     expr.defId = defId
                 }

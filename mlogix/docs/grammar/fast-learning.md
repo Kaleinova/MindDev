@@ -335,8 +335,8 @@ MLogiX是一门静态类型语言，每个值都有它的类型。 但你基本�
 - `Num` 浮点数
 - `Int` 整数
 - `Bool` 布尔类型
-- `Null` 空，它的值只有`null`
 - `Str` 字符串
+- `Option<T>` 可能为空：`Option.Null`（写作 `null`）或 `Option.Some(值)`
 - ......还有很多，以后会遇到
 
 ### 💡类型标注(Type Annotation)
@@ -352,24 +352,21 @@ MLogiX是一门静态类型语言，每个值都有它的类型。 但你基本�
 set a : Int      # 标注变量a为整数类型的变量
 ```
 
-**2. 标注匿名枚举类型**
+**2. 标注可空类型 `?T`**
 
-在变量后加上`:`和多个类型，类型之间用`|`分隔，表示或，多种类型可能。
+空值 `null` 不是单独的类型，它是 `Option<T>` 的无值变体；`?T` 就是 `Option<T>` 的简写。
 ```mlx
-set a : Num | Str # 标注变量a可能是数字或者字符串
+set a : ?Str      # a 要么是 null，要么是 Str
+set b : ?Num = null
 ```
 
-**3. 标注`Null`类型**
+`?` 可以出现在任意类型位置：`?Num`、`Array<?Num>`、`?Array<?Num>` 都合法。
+`Option<Option<T>>` 会报错——嵌套的可空在表示上会塌陷，需要两级可空请自己写带 tag 的 `enum`。
 
-有时变量可能是空值`null`，那么变量就需要一个`Null`类型。
-```mlx
-set a : Str | Num | Null # 标注变量a可能是字符串或者空值
-```
+**3. 不支持联合类型**
 
-MLogiX也提供了简化写法：在类型前加`?`，表示"是否是空值?"
-```mlx
-set a : ? Str | Num      # 同上
-```
+`A | B` 是**语法错误**（不是"以后再支持"）。多选一请用 `enum`，"可能为空"请用 `?T`。
+`Null` 也不再是类型：写 `x: Null` 会明确提示改用 `Option<T>`。
 
 ---
 
@@ -753,27 +750,26 @@ set s = f(1.5)
 枚举可以有类型参数，写法与泛型函数一致（`enum 名字<T, ...>`）。
 每个访问点独立推断，互不影响。
 
-```mlx
-enum Option<T> {
-    None
-    Some(T)
-}
+`Option<T>` 是**内置**的泛型枚举（`Null` / `Some` 两个变体），不用自己声明，
+也不能重复声明：
 
+```mlx
 set a = Option.Some(1)        # T 推断为 Int
 set b = Option.Some("文本")    # T 推断为 Str，与 a 无关
-set n = Option.None           # 合法：T 待推断
+set n = null                  # 就是 Option.Null：T 待推断
+set m = Option.Null           # 同一个构造子，两种写法等价
 set e = Option<Num>.Some(1.0) # 也可以显式写出类型实参
 ```
 
-`Option<T>`这样的枚举类型可以写在类型标注里，用于检查传入的载荷：
+`Option<T>`（或简写 `?T`）可以写在类型标注里，用于检查传入的载荷：
 
 ```mlx
-fn unwrap(x: Option<Int>) -> Int {
-    return 0
+fn unwrapOr(x: ?Int, fallback: Int) -> Int {
+    return fallback
 }
 
-set r = unwrap(Option.Some(1))     # ✅
-set bad = unwrap(Option.Some("s")) # ❌ 类型不匹配：期望 Int，实际 Str
+set r = unwrapOr(Option.Some(1), 0)     # ✅
+set bad = unwrapOr(Option.Some("s"), 0) # ❌ 类型不匹配：期望 Int，实际 Str
 ```
 
 *`match` 对枚举的**穷尽性检查**（是否覆盖全部变体）已实现，见下一章。*
@@ -793,23 +789,19 @@ match c {
 }
 ```
 
-### ⭐三种模式
+### ⭐四种模式
 
 | 模式 | 写法 | 含义 |
 |:---|:---|:---|
 | 通配符 | `_` | 匹配任何值，不绑定 |
 | 绑定 | `x`（裸标识符） | 匹配任何值，并把值绑到新变量 `x` |
 | 变体 | `枚举名.变体` / `枚举名.变体(p1, p2)` | 匹配该枚举的那个变体；载荷按**声明顺序**用子模式解构，可嵌套 |
+| 空 | `null` | 匹配 `Option.Null`；与值 `null` 是同一个构造子，等价于写 `Option.Null` |
 
 ```mlx
-enum Option<T> {
-    None
-    Some(T)
-}
-
 match o {
     Option.Some(x) -> { print(x) }   # x 绑定载荷，类型就是 T 实例化后的类型
-    Option.None -> { print("空") }
+    null -> { print("空") }          # 也可以写 Option.Null
 }
 ```
 
@@ -827,8 +819,8 @@ match s {
 }
 ```
 
-**裸标识符一定是绑定**，不会去匹配变体：写 `None` 只是绑定了一个叫 `None` 的新变量
-（编译器会告警提醒你可能想写 `Option.None`）。
+**裸标识符一定是绑定**，不会去匹配变体：写 `Null` 只是绑定了一个叫 `Null` 的新变量
+（编译器会告警提醒你可能想写 `null` 或 `Option.Null`）。
 
 ### 💡绑定与作用域
 
@@ -843,10 +835,12 @@ match s {
 
 ```
 error: `match` 未覆盖所有取值: `Option.Some(_)` 未被匹配
-note: 被匹配值的类型是 `Option<Int>`，其变体有: None, Some
+note: 被匹配值的类型是 `Option<Int>`，其变体有: Null, Some
 ```
 
-嵌套模式也会被精确检查：只写 `Option.Some(Option.None)` 并不能覆盖
+`null` 与 `Option.Null` 算作同一个变体：两条分支都写会得到「不可达」告警。
+
+嵌套模式也会被精确检查：只写 `Option.Some(Option.Null)` 并不能覆盖
 `Option.Some(Option.Some(_))`，编译器会把它算作缺口。
 
 ### 💡冗余分支（告警）
@@ -856,5 +850,6 @@ note: 被匹配值的类型是 `Option<Int>`，其变体有: None, Some
 
 ### 🔬还不是模式的部分
 
-字面量（`1`、`1.5`、`"s"`、`true`、`null`）、元组 `(a, b)`、范围 `1 :< 5`、or 模式 `A | B`、
+字面量（`1`、`1.5`、`"s"`、`true`）、元组 `(a, b)`、范围 `1 :< 5`、or 模式 `A | B`、
 guard（`模式 if 条件 ->`）都还没支持；写出来会得到「期望模式」的报错与一段提示。
+（`null` 是例外：它已作为匹配 `Option.Null` 的模式支持。）

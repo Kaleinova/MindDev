@@ -295,14 +295,17 @@ class TypeSolver(private val problems: DiagHandler, private val sourceFile: Sour
      * - [Diagnostic.label] 标记**声明方**（[declPos]，期望类型声明处，可能为 null）。
      */
     private fun reportMismatch(t1: Type, t2: Type, pos: Span?, declPos: Span?) {
+        // 先归一化再渲染：未绑定的类型变量显示成 `α` 而不是内部下标（见 [Type.prettyUser]）
+        val actual = read(t1).prettyUser()
+        val expected = read(t2).prettyUser()
         val e = Diagnostic.SemanticDiag(
-            bundle.format("diag.type-mismatch", t1.pretty(), t2.pretty()),
+            bundle.format("diag.type-mismatch", actual, expected),
             Diagnostic.DiagLevel.ERROR,
         )
         problems.addError(e)
-        e.label(pos ?: Span(sourceFile.index, 0, 0), bundle.format("diag.actual-type", t1.pretty()))
+        e.label(pos ?: Span(sourceFile.index, 0, 0), bundle.format("diag.actual-type", actual))
         if (declPos != null) {
-            e.label(declPos, bundle.format("diag.expected-type", t2.pretty()))
+            e.label(declPos, bundle.format("diag.expected-type", expected))
         }
     }
 

@@ -73,5 +73,24 @@ sealed class Type {
         Unknown -> "Unknown"
         Dummy -> "Dummy"
     }
+
+    /**
+     * 用户可见的类型文本：与 [pretty] 唯一的区别是**未绑定的类型变量**渲染成 `α`。
+     *
+     * `Var(3)` 是求解器内部下标，出现在面向用户的诊断里只会像编译器 bug
+     * （`set n : Num = null` 会报「实际 `Option<Var(22)>`」）；而 `α` 恰好与设计文档里
+     * 「`null : Option<α>`」的说法一致。内部表（[mlogix.compiler.core.symbol.SymbolTable.pretty]）
+     * 仍用 [pretty]，保留可诊断的下标。
+     */
+    fun prettyUser(): String = when (this) {
+        is Con -> name
+        is Var -> "α"
+        is Func -> "(${params.joinToString(", ") { it.prettyUser() }}) -> ${result.prettyUser()}"
+        is Arr -> "Array<${element.prettyUser()}>"
+        is App -> "${con.name}<${args.joinToString(", ") { it.prettyUser() }}>"
+        is TupleType -> "(${elements.joinToString(", ") { it.prettyUser() }})"
+        Unknown -> "Unknown"
+        Dummy -> "Dummy"
+    }
 }
 

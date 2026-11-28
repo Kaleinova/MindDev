@@ -6,6 +6,7 @@ import mlogix.compiler.ast.Expr
 import mlogix.compiler.ast.Pattern
 import mlogix.compiler.core.CompilerContext
 import mlogix.compiler.core.span.Span
+import mlogix.compiler.core.type.BuiltinType
 import mlogix.compiler.core.type.Type
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.diagnostic.Diagnostic.SemanticDiag
@@ -132,6 +133,9 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
     ) {
         when (pattern) {
             is Pattern.Wildcard -> Unit
+
+            // `null` 是 `Option.Null` 的惯用拼写：它匹配的是变体，不是新绑定，无需告警
+            is Pattern.Null -> Unit
 
             is Pattern.Binding -> {
                 val name = identifierName(pattern.name) ?: return
@@ -299,6 +303,14 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
             is Pattern.Wildcard -> Pat.Any
             is Pattern.Binding -> Pat.Any
 
+            // `null` 与 `Option.Null` 是同一个构造子（D28）：归一化成同一个 Pat.Ctor，
+            // 于是 `null` 分支与 `Option.Null` 分支能互相判重（后者会被报成不可达）
+            is Pattern.Null -> Pat.Ctor(
+                typeNameOf(expected) ?: BuiltinType.Option.name,
+                BuiltinType.OPTION_NULL_VARIANT,
+                Seq(0),
+            )
+
             is Pattern.Variant -> {
                 val enumName = identifierName(pattern.path.obj)
                 val variantName = identifierName(pattern.path.field) ?: "?"
@@ -369,6 +381,11 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
         variantsOf: (Type) -> Seq<VariantInfo>?,
     ): Boolean = when (pattern) {
         is Pattern.Wildcard -> false
+
+        // `null` 模式只属于 `Option`：被匹配类型不是 `Option` 时它是错误模式（类型检查已就地报过），
+        // 与「写了别的枚举的变体」同一口径——整体退出判定，避免污染正常分支的结论
+        is Pattern.Null ->
+            variantsOf(expected)?.any { it.name == BuiltinType.OPTION_NULL_VARIANT } != true
 
         // 裸标识符一律是**绑定**（匹配所有取值，normalize 也把它当 Pat.Any）：
         // 即使与变体同名，类型检查也只是告警而不是报错，不属于「错误模式」。

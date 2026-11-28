@@ -103,39 +103,27 @@ class ParserTest : CompilerTestBase() {
 
     @Test
     fun `parse function declaration`() {
-        val ast = parse("fn add(a:?(Num Str), b:d) -> r : ?(Num Int), msg : Str { return a + b }")
+        val ast = parse("fn add(a: ?Num, b: Int) -> r : ?Num, msg : Str { return a + b }")
 
         val name = token(TokenType.IDENTIFIER, "add")
+        // `?Num` 脱糖为 `Option<Num>`（D33）：`Option` 是真实的内置类型名，作为类型实参的头部
+        val nullableNum = Expr.Identifier(
+            span,
+            token(TokenType.IDENTIFIER, "Option"),
+            Seq.with(Expr.Identifier(token(TokenType.IDENTIFIER, "Num"))),
+        )
         val aParam = Expr.TypeAnnotation(
             Expr.Identifier(token(TokenType.IDENTIFIER, "a")),
-            Seq.with(
-                Expr.Identifier(token(TokenType.IDENTIFIER, "Null")),
-                Expr.Tuple(
-                    span,
-                    Seq.with(
-                        Expr.Identifier(token(TokenType.IDENTIFIER, "Num")),
-                        Expr.Identifier(token(TokenType.IDENTIFIER, "Str")),
-                    )
-                )
-            ),
+            Seq.with(nullableNum),
         )
         val bParam = Expr.TypeAnnotation(
             Expr.Identifier(token(TokenType.IDENTIFIER, "b")),
-            Seq.with(Expr.Identifier(token(TokenType.IDENTIFIER, "d"))),
+            Seq.with(Expr.Identifier(token(TokenType.IDENTIFIER, "Int"))),
         )
         val results = Seq.with<Expr>(
             Expr.TypeAnnotation(
                 Expr.Identifier(token(TokenType.IDENTIFIER, "r")),
-                Seq.with(
-                    Expr.Identifier(token(TokenType.IDENTIFIER, "Null")),
-                    Expr.Tuple(
-                        span,
-                        Seq.with(
-                            Expr.Identifier(token(TokenType.IDENTIFIER, "Num")),
-                            Expr.Identifier(token(TokenType.IDENTIFIER, "Int")),
-                        )
-                    )
-                )
+                Seq.with(nullableNum),
             ),
             Expr.TypeAnnotation(
                 Expr.Identifier(token(TokenType.IDENTIFIER, "msg")),

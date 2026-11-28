@@ -17,12 +17,11 @@ import org.junit.jupiter.api.Test
  */
 class MatchTest : CompilerTestBase() {
 
-    private val optionEnum = """
-        enum Option<T> {
-            None
-            Some(T)
-        }
-    """.trimIndent()
+    /**
+     * `Option<T> { Null, Some(T) }` 已是**内置枚举**（D26 / R16），测试里不再自己声明
+     * （重复声明会报重复定义）。保留这个空串只是让各用例的模板结构不变。
+     */
+    private val optionEnum = ""
 
     // ========== 正例 ==========
 
@@ -33,9 +32,9 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
-                    Option.None -> { }
+                    Option.Null -> { }
                     Option.Some(x) -> { }
                 }
                 """.trimIndent()
@@ -70,7 +69,7 @@ class MatchTest : CompilerTestBase() {
                 set o = Option.Some(1)
                 match o {
                     Option.Some(x) -> { set n : Int = x }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -100,10 +99,10 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set oo = Option.Some(Option.None)
+                set oo = Option.Some(Option.Null)
                 match oo {
-                    Option.None -> { }
-                    Option.Some(Option.None) -> { }
+                    Option.Null -> { }
+                    Option.Some(Option.Null) -> { }
                     Option.Some(Option.Some(y)) -> { set n : Int = y }
                 }
                 """.trimIndent()
@@ -159,7 +158,7 @@ class MatchTest : CompilerTestBase() {
                 set o = Option.Some(1)
                 match o {
                     Option.Some(x) -> { }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 set n = x
                 """.trimIndent()
@@ -177,7 +176,7 @@ class MatchTest : CompilerTestBase() {
                 set o = Option.Some(1)
                 match o {
                     Option.Some(x) -> { }
-                    Option.None -> { set n = x }
+                    Option.Null -> { set n = x }
                 }
                 """.trimIndent()
             )
@@ -195,7 +194,7 @@ class MatchTest : CompilerTestBase() {
                 set o = Option.Some("s")
                 match o {
                     Option.Some(x) -> { set s : Str = x }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -273,7 +272,7 @@ class MatchTest : CompilerTestBase() {
                 $optionEnum
                 set n = 1
                 match n {
-                    Option.None -> { }
+                    Option.Null -> { }
                     _ -> { }
                 }
                 """.trimIndent()
@@ -296,7 +295,7 @@ class MatchTest : CompilerTestBase() {
             $optionEnum
             set oc = Option.Some(Color.Red)
             match oc {
-                Option.None -> { }
+                Option.Null -> { }
                 Option.Some(Other.Blue) -> { }
                 Option.Some(Color.Red) -> { }
             }
@@ -318,7 +317,7 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
                     Option.Purple -> { }
                     _ -> { }
@@ -338,7 +337,7 @@ class MatchTest : CompilerTestBase() {
                 set o = Option.Some(1)
                 match o {
                     Option.Some -> { }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -386,9 +385,9 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -400,9 +399,9 @@ class MatchTest : CompilerTestBase() {
         assertErrorMentions(
             """
             $optionEnum
-            set o = Option.None
+            set o = Option.Null
             match o {
-                Option.None -> { }
+                Option.Null -> { }
             }
             """.trimIndent(),
             "diag.non-exhaustive-match",
@@ -417,7 +416,7 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o { }
                 """.trimIndent()
             )
@@ -430,10 +429,10 @@ class MatchTest : CompilerTestBase() {
         assertErrorMentions(
             """
             $optionEnum
-            set oo = Option.Some(Option.None)
+            set oo = Option.Some(Option.Null)
             match oo {
-                Option.None -> { }
-                Option.Some(Option.None) -> { }
+                Option.Null -> { }
+                Option.Some(Option.Null) -> { }
             }
             """.trimIndent(),
             "diag.non-exhaustive-match",
@@ -448,10 +447,10 @@ class MatchTest : CompilerTestBase() {
             errors(
                 """
                 $optionEnum
-                set oo = Option.Some(Option.None)
+                set oo = Option.Some(Option.Null)
                 match oo {
-                    Option.None -> { }
-                    Option.Some(Option.None) -> { }
+                    Option.Null -> { }
+                    Option.Some(Option.Null) -> { }
                     Option.Some(Option.Some(x)) -> { }
                 }
                 """.trimIndent()
@@ -466,10 +465,10 @@ class MatchTest : CompilerTestBase() {
         assertWarningMentions(
             """
             $optionEnum
-            set o = Option.None
+            set o = Option.Null
             match o {
-                Option.None -> { }
-                Option.None -> { }
+                Option.Null -> { }
+                Option.Null -> { }
                 Option.Some(x) -> { }
             }
             """.trimIndent(),
@@ -484,10 +483,10 @@ class MatchTest : CompilerTestBase() {
             warnings(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
                     _ -> { }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -501,10 +500,10 @@ class MatchTest : CompilerTestBase() {
             warnings(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
                     z -> { }
-                    Option.None -> { }
+                    Option.Null -> { }
                 }
                 """.trimIndent()
             )
@@ -516,10 +515,10 @@ class MatchTest : CompilerTestBase() {
         assertWarningMentions(
             """
             $optionEnum
-            set oo = Option.Some(Option.None)
+            set oo = Option.Some(Option.Null)
             match oo {
-                Option.Some(Option.None) -> { }
-                Option.Some(Option.None) -> { }
+                Option.Some(Option.Null) -> { }
+                Option.Some(Option.Null) -> { }
                 _ -> { }
             }
             """.trimIndent(),
@@ -534,14 +533,64 @@ class MatchTest : CompilerTestBase() {
         assertWarningMentions(
             """
             $optionEnum
-            set o = Option.None
+            set o = Option.Null
             match o {
-                None -> { }
+                Null -> { }
             }
             """.trimIndent(),
             "diag.binding-named-like-variant",
-            "None",
+            "Null",
             "Option",
+        )
+    }
+
+    @Test
+    fun `null pattern matches the option null variant`() {
+        // `null` 与 `Option.Null` 是同一个构造子（D28）：两者一起用同一套覆盖性判定
+        assertEquals(
+            0,
+            errors(
+                """
+                set o : ?Num = null
+                match o {
+                    null -> { }
+                    Option.Some(v) -> { }
+                }
+                """.trimIndent()
+            )
+        )
+    }
+
+    @Test
+    fun `null pattern does not need the option prefix`() {
+        // `null` 已覆盖 `Null` 变体：再写 `Option.Null` 就是不可达分支
+        assertWarningMentions(
+            """
+            set o : ?Num = null
+            match o {
+                null -> { }
+                Option.Null -> { }
+                Option.Some(v) -> { }
+            }
+            """.trimIndent(),
+            "diag.unreachable-arm",
+        )
+    }
+
+    @Test
+    fun `null pattern requires an option scrutinee`() {
+        // `1` 不是 `Option<α>`：`null` 模式在此是类型错误，不得静默不匹配
+        assertEquals(
+            1,
+            errors(
+                """
+                set n = 1
+                match n {
+                    null -> { }
+                    _ -> { }
+                }
+                """.trimIndent()
+            )
         )
     }
 
@@ -550,14 +599,14 @@ class MatchTest : CompilerTestBase() {
         assertWarningMentions(
             """
             $optionEnum
-            set oo = Option.Some(Option.None)
+            set oo = Option.Some(Option.Null)
             match oo {
-                Option.Some(None) -> { }
+                Option.Some(Null) -> { }
                 _ -> { }
             }
             """.trimIndent(),
             "diag.binding-named-like-variant",
-            "None",
+            "Null",
             "Option",
         )
     }
@@ -569,7 +618,7 @@ class MatchTest : CompilerTestBase() {
             warnings(
                 """
                 $optionEnum
-                set o = Option.None
+                set o = Option.Null
                 match o {
                     value -> { }
                 }

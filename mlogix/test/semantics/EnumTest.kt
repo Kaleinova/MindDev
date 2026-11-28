@@ -169,13 +169,9 @@ class EnumTest : CompilerTestBase() {
             0,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 set a = Option.Some(1)
                 set b = Option.Some("s")
-                set c = Option.None
+                set c = Option.Null
                 """.trimIndent()
             )
         )
@@ -187,10 +183,6 @@ class EnumTest : CompilerTestBase() {
             0,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 set a = Option<Int>.Some(1)
                 """.trimIndent()
             )
@@ -208,10 +200,6 @@ class EnumTest : CompilerTestBase() {
     fun `solved variant type is written back to the variable symbol`() {
         val table = analyzeSymbols(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set b = Option.Some("aaa")
             """.trimIndent()
         )
@@ -222,10 +210,6 @@ class EnumTest : CompilerTestBase() {
     fun `nested variant type is written back fully solved`() {
         val table = analyzeSymbols(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set n = Option.Some(Option.Some(1))
             """.trimIndent()
         )
@@ -236,10 +220,6 @@ class EnumTest : CompilerTestBase() {
     fun `each variable keeps its own solved type`() {
         val table = analyzeSymbols(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a = Option.Some(1)
             set b = Option.Some("s")
             """.trimIndent()
@@ -254,10 +234,6 @@ class EnumTest : CompilerTestBase() {
             0,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 fn unwrap(x: Option<Int>) -> Int { return 0 }
                 set r = unwrap(Option.Some(1))
                 """.trimIndent()
@@ -303,12 +279,8 @@ class EnumTest : CompilerTestBase() {
             0,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 fn isNone(x: Option<Int>) -> Int { return 0 }
-                set r = isNone(Option.None)
+                set r = isNone(Option.Null)
                 """.trimIndent()
             )
         )
@@ -432,10 +404,6 @@ class EnumTest : CompilerTestBase() {
             1,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 fn unwrap(x: Option<Int>) -> Int { return 0 }
                 set r = unwrap(Option.Some("s"))
                 """.trimIndent()
@@ -449,10 +417,6 @@ class EnumTest : CompilerTestBase() {
             1,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                    Some(T)
-                }
                 set a = Option<Int, Str>.Some(1)
                 """.trimIndent()
             )
@@ -480,9 +444,6 @@ class EnumTest : CompilerTestBase() {
             1,
             analyze(
                 """
-                enum Option<T> {
-                    None
-                }
                 fn f(x: Option<Int, Str>) -> Int { return 0 }
                 """.trimIndent()
             )

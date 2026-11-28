@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test
 
 /**
  * 返回值声明的端到端测试（解析 → 名称解析 → 类型推断）：
- * - 裸写形式 `-> Int` / `-> T` / `-> Array<Int>` / `?` 与具名形式 `-> r : Int` 等价；
+ * - 裸写形式 `-> Int` / `-> T` / `-> Array<Int>` / `-> ?Num` 与具名形式 `-> r : Int` 等价；
  * - 多个返回值建模为**元组**（`-> Int, Str` ≡ `(Int, Str)`），名字不进入类型；
  * - 断言求解后符号类型，确认声明真的参与了约束（而不只是错误计数）。
  */
@@ -71,11 +71,15 @@ class ReturnTest : CompilerTestBase() {
     }
 
     @Test
-    fun `nullable return marker means the Null type`() {
-        // `?` 在解析期被合成为 `Null` 标识符；名称解析与类型转换必须同样覆盖它
-        val table = analyzeSymbols("""fn f() -> ? { return null }""")
-        assertEquals(funcOf(BuiltinType.Null), typeOf(table, "f"))
-        assertEquals(1, analyze("""fn f() -> ? { return 1 }"""))
+    fun `nullable return marker desugars to Option`() {
+        // `?T` 在解析期脱糖为 `Option<T>`（D33）；`Null` 不再是类型（D28）
+        val table = analyzeSymbols("""fn f() -> ?Num { return null }""")
+        assertEquals(
+            funcOf(Type.App(BuiltinType.Option, Seq.with(BuiltinType.Num))),
+            typeOf(table, "f"),
+        )
+        // `Num` 不能当 `Option<Num>` 用
+        assertEquals(1, analyze("""fn f() -> ?Num { return 1 }"""))
     }
 
     @Test

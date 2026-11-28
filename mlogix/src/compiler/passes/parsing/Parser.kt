@@ -15,6 +15,7 @@ import mlogix.compiler.core.span.Span
 import mlogix.compiler.core.span.Spanned
 import mlogix.compiler.core.token.Token
 import mlogix.compiler.core.token.TokenType
+import mlogix.compiler.core.type.BuiltinType
 import mlogix.compiler.diagnostic.DiagHandler
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.diagnostic.Diagnostic.ParserDiag
@@ -316,6 +317,7 @@ class Parser(
     /**
      * 分支模式：
      * - `_` 通配符；
+     * - `null`：`Option.Null` 的惯用拼写（与 `null` 值同一个构造子，D28）；
      * - `枚举名.变体` / `枚举名.变体(模式, ...)`（载荷按声明顺序，可嵌套）；
      * - 裸标识符 → 绑定新变量（Rust 风格：要匹配变体必须写全 `枚举名.变体`）。
      *
@@ -324,6 +326,7 @@ class Parser(
      * @return 解析失败返回 null（已报错并推进）
      */
     private fun pattern(): Pattern? {
+        if (check(TokenType.NULL)) return Pattern.Null(next().span)
         if (!check(TokenType.IDENTIFIER)) {
             error(bundle.format("diag.miss-pattern", lookAhead(0).type))
                 .label(lookAhead(0), "")
@@ -525,18 +528,16 @@ class Parser(
                 error(bundle.get("diag.expected-arrow-but-colon"))
                     .label(arrow)
             }
-            if (check(TokenType.QUESTION_MARK)) {
-                results.add(Expr.Identifier(Token(next().span, TokenType.IDENTIFIER, "Null")))
-                if (check(TokenType.COMMA)) {
-                    warning(bundle.get("diag.redundant-comma"))
-                        .label(next(), "")
-                }
-            }
-
             var isSeparatorOptional = false
             results.add(
                 seq(
                     {
+                        // 可空返回值 `-> ?Num`：`?` 是类型前缀，与形参注解共用同一套文法（D33）
+                        if (check(TokenType.QUESTION_MARK)) {
+                            val type = typeExpr()
+                            isSeparatorOptional = type !is Expr.TypeAnnotation
+                            return@seq type
+                        }
                         consume(TokenType.IDENTIFIER) {
                             error(bundle.get("diag.miss-ident-as-result")).label(lookAhead(0))
                         }?.let {
@@ -875,7 +876,7 @@ class Parser(
             val lParen = next()
             val scope = openScope(ScopeKind.VARIANT_FIELDS, lParen)
             val fields = seq(
-                { identifier() },
+                { typeExpr() },
                 EnumSet.of(TokenType.COMMA, TokenType.NEWLINE),
                 { false },
                 {
@@ -1466,8 +1467,16 @@ class Parser(
             if (check(TokenType.CLOSE_ANGLES)) {
                 return GenericsResult.Success(start, next().span, gens)
             }
-            if (check(TokenType.IDENTIFIER)) {
+            if (check(TokenType.IDENTIFIER) || check(TokenType.QUESTION_MARK)) {
+                // `?` 是类型前缀
+                val question = if (check(TokenType.QUESTION_MARK)) next() else null
+                if (!check(TokenType.IDENTIFIER)) {
+                    error(bundle.get("diag.miss-type"))
+                        .label(question ?: lookAhead(0), bundle.get("diag.miss-type.help"))
+                    return GenericsResult.Failure
+                }
                 val id = next()
+                var argument = Expr.Identifier(id)
 
                 // 检查子泛型
                 if (check(TokenType.LESS)) {
@@ -1479,18 +1488,17 @@ class Parser(
 
                         is GenericsResult.Success -> {
                             subGenerics.checkEmpty()
-                            gens.add(
-                                Expr.Identifier(
-                                    between(id, subGenerics.closeAngle.takeFirst(1)),
-                                    id,
-                                    subGenerics.generics
-                                )
+                            argument = Expr.Identifier(
+                                between(id, subGenerics.closeAngle.takeFirst(1)),
+                                id,
+                                subGenerics.generics
                             )
                             when (subGenerics.closeAngle.len) {
                                 // `>`属于子泛型
                                 1 -> {}
                                 // `>>`，第一个`>`属于子泛型
                                 2 -> {
+                                    gens.add(nullableIf(question, argument))
                                     return GenericsResult.Success(
                                         start,
                                         subGenerics.closeAngle.takeLast(1),
@@ -1499,6 +1507,7 @@ class Parser(
                                 }
                                 // `>>>`，第一个`>`属于子泛型
                                 3 -> {
+                                    gens.add(nullableIf(question, argument))
                                     return GenericsResult.Success(
                                         start,
                                         subGenerics.closeAngle.takeLast(2),
@@ -1508,9 +1517,8 @@ class Parser(
                             }
                         }
                     }
-                } else {
-                    gens.add(Expr.Identifier(id))
                 }
+                gens.add(nullableIf(question, argument))
                 match(TokenType.COMMA)
                 continue
             }
@@ -1537,8 +1545,17 @@ class Parser(
     }
 
     /**
-     * 传入[TokenType.IDENTIFIER]后尝试解析类型注解，
-     * 失败则返回[subject]
+     * 传入[TokenType.IDENTIFIER]后尝试解析类型注解；没有 `: 类型` 时原样返回[subject]。
+     *
+     * 文法（D33 / D34）：
+     * ```
+     * annotation := ':' typeExpr
+     * typeExpr   := '?' typeAtom | typeAtom
+     * typeAtom   := IDENT ('<' typeExpr (',' typeExpr)* '>')? | '(' typeExpr ')'
+     * ```
+     * 联合类型 `A | B` **不再合法**：遇到 `|` 一律报 [diag.union-not-supported]（语法错误，D34），
+     * 并继续把剩余分支解析掉以便恢复，但产出的 [Expr.TypeAnnotation.types] 只保留第一个类型。
+     *
      * @param subject 已被消耗的[TokenType.IDENTIFIER]/[TokenType.LITERALS]
      */
     private fun annotation(subject: Expr.Identifier): Expr {
@@ -1549,46 +1566,64 @@ class Parser(
                 error(bundle.get("diag.unexpected-generic-type-in-type-annotation"))
                     .label(subject.span.takeLast(subject.span.len - subject.token.span.len))
             }
-            val enums = anonymousEnum() ?: return Expr.Dummy(between(colon, prevToken))
-            if (!enums.isEmpty) return Expr.TypeAnnotation(subject, enums)
-            // 如果标注数量为0，视作Identifier
+            val first = typeExpr()
+            if (first is Expr.Dummy) return Expr.Dummy(between(colon, prevToken))
+            if (check(TokenType.OR)) {
+                // 先把剩余分支消费掉，让 label 覆盖完整的 `A | B`
+                while (match(TokenType.OR)) typeExpr()
+                error(bundle.get("diag.union-not-supported"))
+                    .label(between(first, prevToken), bundle.get("diag.union-not-supported.help"))
+            }
+            return Expr.TypeAnnotation(subject, Seq.with(first))
         }
         return subject
     }
 
-    private fun anonymousEnum(): Seq<Expr>? {
-        val enums = Seq<Expr>(3)
-        // ?
-        if (check(TokenType.QUESTION_MARK)) {
-            enums.add(Expr.Identifier(Token(next().span, TokenType.IDENTIFIER, "Null")))
-            if (check(TokenType.OR)) {
-                warning(bundle.get("diag.redundant-or"))
-                    .label(next(), "")
-            }
+    /**
+     * 类型表达式：`?` 前缀 + 类型原子（D33）。
+     *
+     * `?T` 直接脱糖成 `Option<T>`——`Option` 是**真实的内置类型名**（，
+     * 所以 `?` 在 `typeExpr` 出现的每个位置都成立（含类型实参位置）。
+     *
+     * **`?` 只表示"紧跟在它后面的那个类型是 Option"**，嵌套时位置决定含义：
+     * `?Array<Num>` = `Option<Array<Num>>`（整个数组可能为空），
+     * `Array<?Num>` = `Array<Option<Num>>`（元素各自可能为空），
+     * `?Array<?Num>` = `Option<Array<Option<Num>>>`。三者不是同一个类型。
+     *
+     * 目前 `Expr.Identifier.generics` 只装标识符，所以 `?(Num, Str)` 这类「可空元组」装不进去；
+     * 那是元组类型本身尚未有归属的问题（`Array<(Num, Str)>` 同样装不进），这里只明确报错。
+     */
+    private fun typeExpr(): Expr {
+        val question = if (check(TokenType.QUESTION_MARK)) next() else null
+        val atom = typeAtom()
+        if (question == null) return atom
+        if (atom is Expr.Dummy) return atom
+        val identifier = atom as? Expr.Identifier
+        if (identifier == null) {
+            error(bundle.get("diag.option-arg-not-name"))
+                .label(atom, bundle.get("diag.option-arg-not-name.help"))
+            return Expr.Dummy(between(question, atom))
         }
+        return nullableOf(question, identifier)
+    }
 
-        // tuple1 | tuple2 ...
-        var hasError = false
-        while (!isAtEnd) {
-            if (check(TokenType.LPAREN)) {
-                val tuple = tuple()
-                if (tuple is Expr.Dummy) {
-                    hasError = true
-                } else if (!hasError) {
-                    enums.add(tuple)
-                }
-            } else {
-                val id = identifier()
-                if (id is Expr.Dummy) {
-                    hasError = true
-                } else if (!hasError) {
-                    enums.add(id)
-                }
-            }
-            if (!match(TokenType.OR)) break
-        }
-        if (hasError) return null
-        return enums
+    /** `?T` → `Option<T>`：合成 `Option` 标识符，span 覆盖 `?T` 整段 */
+    private fun nullableOf(question: Token, inner: Expr.Identifier): Expr.Identifier {
+        val optionToken = Token(question.span, TokenType.IDENTIFIER, BuiltinType.Option.name)
+        return Expr.Identifier(between(question, inner), optionToken, Seq.with(inner))
+    }
+
+    /** 有 `?` 时产出 `Option<T>`，否则原样返回 [inner]（泛型实参位置的统一入口） */
+    private fun nullableIf(question: Token?, inner: Expr.Identifier): Expr.Identifier =
+        if (question == null) inner else nullableOf(question, inner)
+
+    /** 类型原子：`标识符[<类型实参...>]` 或元组类型 `(T1, T2)`；失败时只报错、不吞 token */
+    private fun typeAtom(): Expr {
+        if (check(TokenType.LPAREN)) return tuple()
+        if (check(TokenType.IDENTIFIER)) return identifierWithGenerics(next())
+        error(bundle.get("diag.miss-type"))
+            .label(lookAhead(0), bundle.get("diag.miss-type.help"))
+        return Expr.Dummy(lookAhead(0).span)
     }
 
     /**

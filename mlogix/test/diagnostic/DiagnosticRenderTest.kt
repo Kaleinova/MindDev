@@ -103,10 +103,6 @@ class DiagnosticRenderTest : CompilerTestBase() {
     fun `extra type argument label is visible in the rendered diagnostic`() {
         val rendered = renderEnumArity(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a = Option<Int, Str>.Some(1)
             """.trimIndent()
         )
@@ -120,10 +116,6 @@ class DiagnosticRenderTest : CompilerTestBase() {
     fun `multiple extra type arguments all render on their own rows`() {
         val rendered = renderEnumArity(
             """
-            enum Option<T> {
-                None
-                Some(T)
-            }
             set a = Option<Int, Str, Bool>.Some(1)
             """.trimIndent()
         )
