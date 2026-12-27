@@ -74,4 +74,5 @@ fun registerMainTask(taskName: String, vararg arguments: String) {
 
 registerMainTask("compile", "c")                       // 编译（普通模式）
 registerMainTask("compile-debug", "c", "d")            // 编译 + debug 输出（AST 等）
+registerMainTask("compile-hir", "c", "-dump=hir")       // 编译 + HIR dump
 registerMainTask("tokenize-debug", "t", "d")           // 只看 token

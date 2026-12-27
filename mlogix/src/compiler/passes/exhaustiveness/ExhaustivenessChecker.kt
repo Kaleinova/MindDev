@@ -2,14 +2,14 @@ package mlogix.compiler.passes.exhaustiveness
 
 import arc.struct.ObjectSet
 import arc.struct.Seq
-import mlogix.compiler.ast.Expr
-import mlogix.compiler.ast.Pattern
 import mlogix.compiler.core.CompilerContext
 import mlogix.compiler.core.span.Span
 import mlogix.compiler.core.type.BuiltinType
 import mlogix.compiler.core.type.Type
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.diagnostic.Diagnostic.SemanticDiag
+import mlogix.compiler.ir.hir.HirExpr
+import mlogix.compiler.ir.hir.HirPattern
 import mlogix.util.I18N.bundle
 
 /**
@@ -33,7 +33,7 @@ class MatchCoverage(
     val matchSpan: Span,
     val scrutineeSpan: Span,
     val scrutineeType: Type,
-    val arms: Seq<Pattern>,
+    val arms: Seq<HirPattern>,
     val variantsOf: (Type) -> Seq<VariantInfo>?,
     val solve: (Type) -> Type,
 )
@@ -127,17 +127,17 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
      * 写 `None` 不会匹配变体 `None`，而是绑定一个叫 `None` 的新变量（rustc 的经典坑）。
      */
     private fun warnBindingsNamedLikeVariant(
-        pattern: Pattern,
+        pattern: HirPattern,
         expected: Type,
         variantsOf: (Type) -> Seq<VariantInfo>?,
     ) {
         when (pattern) {
-            is Pattern.Wildcard -> Unit
+            is HirPattern.Wildcard -> Unit
 
             // `null` 是 `Option.Null` 的惯用拼写：它匹配的是变体，不是新绑定，无需告警
-            is Pattern.Null -> Unit
+            is HirPattern.Null -> Unit
 
-            is Pattern.Binding -> {
+            is HirPattern.Binding -> {
                 val name = identifierName(pattern.name) ?: return
                 val variants = variantsOf(expected) ?: return
                 if (variants.any { it.name == name }) {
@@ -146,7 +146,7 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
                 }
             }
 
-            is Pattern.Variant -> {
+            is HirPattern.Variant -> {
                 val name = identifierName(pattern.path.field) ?: return
                 val variant = variantsOf(expected)?.firstOrNull { it.name == name }
                 for ((i, arg) in pattern.args.withIndex()) {
@@ -298,20 +298,20 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
      * 模式矩阵的「每行列数一致」不变量会被破坏，补齐成 `_` 既保持不变量，
      * 也避免在已经报错的代码上再叠一条穷尽性错误。
      */
-    private fun normalize(pattern: Pattern, expected: Type, variantsOf: (Type) -> Seq<VariantInfo>?): Pat =
+    private fun normalize(pattern: HirPattern, expected: Type, variantsOf: (Type) -> Seq<VariantInfo>?): Pat =
         when (pattern) {
-            is Pattern.Wildcard -> Pat.Any
-            is Pattern.Binding -> Pat.Any
+            is HirPattern.Wildcard -> Pat.Any
+            is HirPattern.Binding -> Pat.Any
 
             // `null` 与 `Option.Null` 是同一个构造子（D28）：归一化成同一个 Pat.Ctor，
             // 于是 `null` 分支与 `Option.Null` 分支能互相判重（后者会被报成不可达）
-            is Pattern.Null -> Pat.Ctor(
+            is HirPattern.Null -> Pat.Ctor(
                 typeNameOf(expected) ?: BuiltinType.Option.name,
                 BuiltinType.OPTION_NULL_VARIANT,
                 Seq(0),
             )
 
-            is Pattern.Variant -> {
+            is HirPattern.Variant -> {
                 val enumName = identifierName(pattern.path.obj)
                 val variantName = identifierName(pattern.path.field) ?: "?"
                 val info = variantsOf(expected)?.firstOrNull { it.name == variantName }
@@ -339,8 +339,8 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
             }
     }
 
-    private fun identifierName(expr: Expr?): String? {
-        val identifier = expr as? Expr.Identifier ?: return null
+    private fun identifierName(expr: HirExpr?): String? {
+        val identifier = expr as? HirExpr.Identifier ?: return null
         return (identifier.token.literal as? String) ?: identifier.token.type.toString()
     }
 
@@ -376,22 +376,22 @@ class ExhaustivenessChecker(private val context: CompilerContext) {
      * （`match n { Option.None -> }`）——那种模式同样匹配不到任何取值。
      */
     private fun mismatchedVariantPattern(
-        pattern: Pattern,
+        pattern: HirPattern,
         expected: Type,
         variantsOf: (Type) -> Seq<VariantInfo>?,
     ): Boolean = when (pattern) {
-        is Pattern.Wildcard -> false
+        is HirPattern.Wildcard -> false
 
         // `null` 模式只属于 `Option`：被匹配类型不是 `Option` 时它是错误模式（类型检查已就地报过），
         // 与「写了别的枚举的变体」同一口径——整体退出判定，避免污染正常分支的结论
-        is Pattern.Null ->
+        is HirPattern.Null ->
             variantsOf(expected)?.any { it.name == BuiltinType.OPTION_NULL_VARIANT } != true
 
         // 裸标识符一律是**绑定**（匹配所有取值，normalize 也把它当 Pat.Any）：
         // 即使与变体同名，类型检查也只是告警而不是报错，不属于「错误模式」。
-        is Pattern.Binding -> false
+        is HirPattern.Binding -> false
 
-        is Pattern.Variant -> {
+        is HirPattern.Variant -> {
             val variants = variantsOf(expected)
             val variantName = identifierName(pattern.path.field)
             val info = variants?.firstOrNull { it.name == variantName }

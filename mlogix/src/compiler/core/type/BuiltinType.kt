@@ -22,7 +22,8 @@ object BuiltinType {
      *
      * 它取代了旧的 `Null` 类型（D28）：语言里只有「`Option` 的无值变体」这一个"空"的概念，
      * `null` 字面量就是它的惯用拼写，`?T` 就是 `Option<T>` 的糖（D33）。
-     * 注册细节见 `Resolver.registerBuiltinOption`。
+     * 名称注册见 `Resolver.registerBuiltinOption`；声明形状由 DESUGAR 合成到
+     * `HirProgram.prelude`，类型推断再按普通枚举分析。
      */
     val Option: Type.Con = Type.Con("Option")
 

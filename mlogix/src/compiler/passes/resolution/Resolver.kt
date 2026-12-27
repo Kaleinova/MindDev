@@ -1,5 +1,6 @@
 package mlogix.compiler.passes.resolution
 
+import arc.struct.ObjectMap
 import arc.struct.Seq
 import mlogix.compiler.ast.Expr
 import mlogix.compiler.ast.Pattern
@@ -7,13 +8,16 @@ import mlogix.compiler.ast.Stmt
 import mlogix.compiler.core.CompilerContext
 import mlogix.compiler.core.SourceFile
 import mlogix.compiler.core.span.Span
-import mlogix.compiler.core.symbol.*
+import mlogix.compiler.core.symbol.DefId
+import mlogix.compiler.core.symbol.Scope
+import mlogix.compiler.core.symbol.Symbol
+import mlogix.compiler.core.symbol.SymbolTable
 import mlogix.compiler.core.type.BuiltinType
 import mlogix.compiler.core.type.Type
-import mlogix.compiler.core.type.TypeOrigin
 import mlogix.compiler.core.type.TypeScheme
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.diagnostic.Diagnostic.SemanticDiag
+import mlogix.compiler.ir.BuiltinOptionInfo
 import mlogix.compiler.ir.ResolutionResult
 import mlogix.util.I18N.bundle
 
@@ -38,18 +42,31 @@ class Resolver(private val context: CompilerContext) {
     private var currentStructDefId: DefId? = null
 
     /**
+     * RESOLUTION 阶段临时的声明形状表（Resolver 每次运行重建，不进入 Symbol）。
+     * 名称解析需要在 HIR 尚不存在时查枚举变体/结构体成员；类型推断与后续 pass 读 HIR。
+     */
+    private lateinit var enumDecls: ObjectMap<DefId, EnumVariants>
+    private lateinit var structDecls: ObjectMap<DefId, StructDecl>
+    private var builtinOption: BuiltinOptionInfo? = null
+
+    private class StructDecl(val fields: StructFields, val methods: StructMethods)
+
+    /**
      * 一个文件 一次调用 就地改写AST
      */
     fun resolve(ast: Stmt, sourceFile: SourceFile): ResolutionResult {
         this.sourceFile = sourceFile
         this.symbolTable = SymbolTable()
         this.rootScope = Scope(null)
+        this.enumDecls = ObjectMap()
+        this.structDecls = ObjectMap()
+        this.builtinOption = null
 
         registerBuiltins(rootScope)
 
         resolveStmt(ast, rootScope)
 
-        return ResolutionResult(ast, rootScope, symbolTable)
+        return ResolutionResult(ast, rootScope, symbolTable, builtinOption)
     }
 
     // ========== 内置类型预置（prelude） ==========
@@ -68,9 +85,8 @@ class Resolver(private val context: CompilerContext) {
     /**
      * 内置可空枚举 `Option<T> { Null, Some(T) }`（D26 / R16）。
      *
-     * 只登记**结构**（枚举符号 + 变体表 + 变体符号）：变体载荷的类型需要一个新鲜的类型变量，
-     * 只有 [mlogix.compiler.passes.typing.TypeInferencer] 的求解器能创建，所以类型留到
-     * `TYPE_INFERENCE` 的首步填（`TypeInferencer.registerBuiltinOption`）。
+     * 只登记名称与结构（枚举/类型参数/变体符号以及解析用的变体表）。完整 HIR 声明由 DESUGAR
+     * 根据 [BuiltinOptionInfo] 合成；变体载荷的类型由 TYPE_INFERENCE 在 HIR 上统一推断。
      *
      * 变体名与用户枚举一致地**不进作用域**：只能写 `Option.Null` / `Option.Some(x)`，
      * 裸写 `Some`/`Null` 不会解析成变体（`Null` 作为类型名会给出一条专门的诊断，见
@@ -80,16 +96,18 @@ class Resolver(private val context: CompilerContext) {
         val span = Span(sourceFile.index, 0, 0)
         val optionSymbol = symbolTable.declare(BuiltinType.Option.name, BuiltinType.Unknown, span)
         scope.bind(BuiltinType.Option.name, optionSymbol.id)
-        optionSymbol.values.put(Symbol.ENUM_KEY, true)
-        optionSymbol.values.put(Symbol.ENUM_TYPE_PARAM_COUNT_KEY, 1)
         val variants = EnumVariants()
-        optionSymbol.values.put(Symbol.ENUM_VARIANTS_KEY, variants)
+        enumDecls.put(optionSymbol.id, variants)
 
+        // 类型参数 T 不绑定进作用域：它只供合成 HIR 的 `Option<T>` / `Some(T)` 引用。
+        val typeParamSymbol = symbolTable.declare("T", BuiltinType.Unknown, span)
+        val variantDefIds = ObjectMap<String, DefId>()
         for (variantName in BuiltinType.optionVariants()) {
             val variantSymbol = symbolTable.declare(variantName, BuiltinType.Unknown, span)
-            variantSymbol.values.put(Symbol.ENUM_VARIANT_KEY, true)
             variants.put(variantName, variantSymbol.id)
+            variantDefIds.put(variantName, variantSymbol.id)
         }
+        builtinOption = BuiltinOptionInfo(optionSymbol.id, typeParamSymbol.id, variantDefIds)
     }
 
     // ========== 语句解析 ==========
@@ -259,20 +277,7 @@ class Resolver(private val context: CompilerContext) {
                 .label(typeParam, bundle.get("diag.hkt-not-supported.help"))
         }
         val symbol = declare(name, BuiltinType.Unknown, typeParam.span, scope)
-        symbol?.values?.put(Symbol.TYPE_PARAM_KEY, true)
         typeParam.defId = symbol?.id
-    }
-
-    /**
-     * 在另一个作用域里绑定**同名类型参数**（不回填 [Expr.Identifier.defId]）。
-     *
-     * 用于「字段默认值」这种只见类型参数、不见字段的作用域：[resolveTypeParam] 会把
-     * `defId` 覆盖成后一个符号，而字段类型注解必须稳定指向同一个符号。
-     */
-    private fun bindTypeParamName(typeParam: Expr.Identifier, scope: Scope) {
-        val name = (typeParam.token.literal as? String) ?: typeParam.token.type.toString()
-        val symbol = declare(name, BuiltinType.Unknown, typeParam.span, scope)
-        symbol?.values?.put(Symbol.TYPE_PARAM_KEY, true)
     }
 
     /**
@@ -328,7 +333,7 @@ class Resolver(private val context: CompilerContext) {
     }
 
     /**
-     * 枚举声明：登记枚举类型符号（[Symbol.ENUM_KEY]）与 `变体名 → 变体 DefId` 表。
+     * 枚举声明：登记枚举类型符号与 `变体名 → 变体 DefId` 表。
      *
      * 变体符号**不绑定到作用域**——变体只能经 `枚举名.变体` 访问（Rust 用 `::`，本语言用 `.`），
      * 因此不同枚举可以有同名变体（`Option.None` 与 `Result.None` 互不干扰），
@@ -343,10 +348,8 @@ class Resolver(private val context: CompilerContext) {
         stmt.defId = enumSymbol?.id
         if (enumSymbol == null) return
 
-        enumSymbol.values.put(Symbol.ENUM_KEY, true)
-        enumSymbol.values.put(Symbol.ENUM_TYPE_PARAM_COUNT_KEY, stmt.typeParams?.size ?: 0)
         val variants = EnumVariants()
-        enumSymbol.values.put(Symbol.ENUM_VARIANTS_KEY, variants)
+        enumDecls.put(enumSymbol.id, variants)
 
         // 泛型形参先绑定：变体载荷（`Some(T)`、`Named { x: T }`）要能解析到它
         val enumScope = scope.child()
@@ -362,7 +365,6 @@ class Resolver(private val context: CompilerContext) {
                 continue
             }
             val variantSymbol = symbolTable.declare(variantName, BuiltinType.Unknown, variant.name.span)
-            variantSymbol.values.put(Symbol.ENUM_VARIANT_KEY, true)
             variants.put(variantName, variantSymbol.id)
             variant.name.defId = variantSymbol.id
 
@@ -415,13 +417,13 @@ class Resolver(private val context: CompilerContext) {
                 // - 左侧是**别的类型名**（结构体名等）：直接说「它不是枚举类型」；
                 // - 左侧根本不是类型名（是变量、甚至未声明）：先按普通表达式解析
                 //   （未声明时在此报「未声明的标识符」），再按「它不是枚举类型」报。
-                val enumSymbol = typeSymbol?.takeIf { it.values.get(Symbol.ENUM_KEY) == true }
+                val enumSymbol = typeSymbol?.takeIf { enumDecls.containsKey(it.id) }
                 if (enumSymbol != null) {
                     resolveEnumVariantAccess(pattern.path, enumSymbol, scope)
                 } else {
                     resolveExpr(pattern.path.obj, scope)
                     val objSymbol = (pattern.path.obj as? Expr.Identifier)?.defId?.let { symbolTable.get(it) }
-                    val notEnum = typeSymbol ?: objSymbol?.takeIf { it.values.get(Symbol.ENUM_KEY) != true }
+                    val notEnum = typeSymbol ?: objSymbol?.takeIf { !enumDecls.containsKey(it.id) }
                     if (notEnum != null) {
                         error(bundle.format("diag.pattern-not-enum", notEnum.name))
                             .label(pattern.path.obj, bundle.get("diag.pattern-not-enum.help"))
@@ -526,7 +528,7 @@ class Resolver(private val context: CompilerContext) {
                 val typeSymbol = typeSymbolOf(expr.obj, scope)
                 if (typeSymbol != null) {
                     // 左侧是**类型名**：右侧不是普通标识符，而是该类型的成员（枚举变体 / 结构体成员）
-                    if (typeSymbol.values.get(Symbol.ENUM_KEY) == true) {
+                    if (enumDecls.containsKey(typeSymbol.id)) {
                         resolveEnumVariantAccess(expr, typeSymbol, scope)
                     } else {
                         resolveStructMemberAccess(expr, typeSymbol, scope)
@@ -565,8 +567,8 @@ class Resolver(private val context: CompilerContext) {
             return
         }
         val memberName = (memberIdent.token.literal as? String) ?: memberIdent.token.type.toString()
-        val fields = structSymbol.values.get(Symbol.STRUCT_FIELDS_KEY) as? StructFields
-        val methods = structSymbol.values.get(Symbol.STRUCT_METHODS_KEY) as? StructMethods
+        val fields = structDecls.get(structSymbol.id)?.fields
+        val methods = structDecls.get(structSymbol.id)?.methods
         val fieldDefId = fields?.get(memberName)
         val methodDefId = methods?.get(memberName)
         when {
@@ -623,8 +625,8 @@ class Resolver(private val context: CompilerContext) {
             return
         }
         val fieldName = (fieldIdent.token.literal as? String) ?: fieldIdent.token.type.toString()
-        val fields = structSymbol.values.get(Symbol.STRUCT_FIELDS_KEY) as? StructFields
-        val methods = structSymbol.values.get(Symbol.STRUCT_METHODS_KEY) as? StructMethods
+        val fields = structDecls.get(structSymbol.id)?.fields
+        val methods = structDecls.get(structSymbol.id)?.methods
         val fieldDefId = fields?.get(fieldName)
         val methodDefId = methods?.get(fieldName)
         when {
@@ -661,14 +663,11 @@ class Resolver(private val context: CompilerContext) {
         stmt.defId = structSymbol?.id
         if (structSymbol == null) return
 
-        // 结构体符号登记：类型（Con/App）与构造器类型由 TypeInferencer 构建，
-        // 这里只登记成员表、类型参数数量与字段声明表（字段类型由 TypeInferencer 回填）
-        structSymbol.values.put(Symbol.STRUCT_KEY, true)
-        structSymbol.values.put(Symbol.STRUCT_TYPE_PARAM_COUNT_KEY, stmt.typeParams?.size ?: 0)
+        // 结构体符号登记：类型（Con/App）与构造器类型由 TypeInferencer 在 HIR 上构建，
+        // 这里只登记 RESOLUTION 解析成员名所需的临时声明表。
         val fieldDefs = StructFields()
         val methodDefs = StructMethods()
-        structSymbol.values.put(Symbol.STRUCT_FIELDS_KEY, fieldDefs)
-        structSymbol.values.put(Symbol.STRUCT_METHODS_KEY, methodDefs)
+        structDecls.put(structSymbol.id, StructDecl(fieldDefs, methodDefs))
 
         // 泛型形参先绑定：字段类型与方法签名（`v: T`、`-> T`）都要能解析到它
         val structScope = scope.child()
@@ -679,27 +678,19 @@ class Resolver(private val context: CompilerContext) {
         stmt.typeParams?.let { typeParams ->
             for (typeParam in typeParams) {
                 resolveTypeParam(typeParam, structScope)
-                // 默认值作用域里再绑定一次同名类型参数（**另立符号，不回填 typeParam.defId**：
-                // 那个 DefId 必须唯一指向 structScope 里的符号，否则字段类型注解 `v: T`
-                // 会解析到另一侧符号，类型推断写进去的类型就不是字段看到的那个）
-                bindTypeParamName(typeParam, defaultScope)
+                // 默认值作用域只看见类型参数，但必须绑定到**同一个** DefId：
+                // 若另立符号，默认值表达式里的 `T` 就与声明处的类型参数不是同一个定义，
+                // HIR 的类型参数索引也就无法把它认成类型参数。
+                val name = (typeParam.token.literal as? String) ?: typeParam.token.type.toString()
+                typeParam.defId?.let { defaultScope.bind(name, it) }
             }
         }
 
-        val fieldNames = Seq<String>(stmt.fields.size)
-        val fieldDefIds = Seq<DefId>(stmt.fields.size)
-        val fieldSpans = Seq<Span>(stmt.fields.size)
-        val fieldOrigins = Seq<TypeOrigin>(stmt.fields.size)
         for (field in stmt.fields) {
             val fieldName = (field.name.token.literal as? String) ?: field.name.token.type.toString()
             val fieldSymbol = declare(fieldName, BuiltinType.Unknown, field.name.span, structScope)
             if (fieldSymbol == null) continue
-            fieldSymbol.values.put(Symbol.STRUCT_FIELD_KEY, true)
             field.defId = fieldSymbol.id
-            fieldNames.add(fieldName)
-            fieldDefIds.add(fieldSymbol.id)
-            fieldSpans.add(field.name.span)
-            fieldOrigins.add(TypeOrigin(field.name.span))
             fieldDefs.put(fieldName, fieldSymbol.id)
 
             // 字段类型注解里的类型名（`x : Array<Int>` 的 `Array` `Int`）
@@ -720,19 +711,12 @@ class Resolver(private val context: CompilerContext) {
                 continue
             }
             val methodSymbol = symbolTable.declare(methodName, BuiltinType.Fn, method.name?.span ?: method.span)
-            methodSymbol.values.put(Symbol.STRUCT_METHOD_KEY, true)
-            methodSymbol.values.put(Symbol.STRUCT_METHOD_OWNER_KEY, structSymbol)
             method.defId = methodSymbol.id
             methodDefs.put(methodName, methodSymbol.id)
         }
         for (method in stmt.methods) {
             resolveMethodStmt(method, structScope, structSymbol.id)
         }
-
-        structSymbol.values.put(
-            Symbol.STRUCT_FIELD_TABLE_KEY,
-            StructFieldTable(fieldNames, fieldDefIds, fieldSpans, fieldOrigins),
-        )
     }
 
     /**
@@ -792,8 +776,7 @@ class Resolver(private val context: CompilerContext) {
     private fun implicitSelfField(expr: Expr.Identifier, scope: Scope): Expr {
         val structDefId = currentStructDefId ?: return expr
         val symbol = symbolTable.get(structDefId) ?: return expr
-        if (symbol.values.get(Symbol.STRUCT_KEY) != true) return expr
-        val fields = symbol.values.get(Symbol.STRUCT_FIELDS_KEY) as? StructFields ?: return expr
+        val fields = structDecls.get(symbol.id)?.fields ?: return expr
         val name = (expr.token.literal as? String) ?: return expr
         val fieldDefId = fields.get(name) ?: return expr
         // 字段名被局部变量/形参遮蔽时按普通名字解析（作用域层级更近者优先，Rust 同此行为）
@@ -813,7 +796,7 @@ class Resolver(private val context: CompilerContext) {
         if (!isCallee) return expr
         val structDefId = currentStructDefId ?: return expr
         val symbol = symbolTable.get(structDefId) ?: return expr
-        val methods = symbol.values.get(Symbol.STRUCT_METHODS_KEY) as? StructMethods ?: return expr
+        val methods = structDecls.get(symbol.id)?.methods ?: return expr
         val name = (expr.token.literal as? String) ?: return expr
         val methodDefId = methods.get(name) ?: return expr
         // 方法名**不**绑定在作用域里（只能经成员访问），所以 `scope.lookup` 要么为 null（正常情况），
@@ -848,7 +831,7 @@ class Resolver(private val context: CompilerContext) {
             return
         }
         val fieldName = (fieldIdent.token.literal as? String) ?: fieldIdent.token.type.toString()
-        val variants = enumSymbol.values.get(Symbol.ENUM_VARIANTS_KEY) as? EnumVariants
+        val variants = enumDecls.get(enumSymbol.id)
         val variantDefId = variants?.get(fieldName)
         if (variantDefId == null) {
             error(bundle.format("diag.no-such-variant", enumSymbol.name, fieldName))
@@ -869,8 +852,8 @@ class Resolver(private val context: CompilerContext) {
         val ident = expr as? Expr.Identifier ?: return null
         val name = (ident.token.literal as? String) ?: return null
         val symbol = scope.lookup(name)?.let { symbolTable.get(it) } ?: return null
-        val isEnum = symbol.values.get(Symbol.ENUM_KEY) == true
-        val isStruct = symbol.values.get(Symbol.STRUCT_KEY) == true
+        val isEnum = enumDecls.containsKey(symbol.id)
+        val isStruct = structDecls.containsKey(symbol.id)
         return if (isEnum || isStruct) symbol else null
     }
 

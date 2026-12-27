@@ -55,10 +55,15 @@
 - **Pass 流水线** `mlogix/src/compiler/pipeline/Pipeline.kt`：按序执行一串 `CompilerPass`（契约
   `mlogix/src/compiler/core/pass/CompilerPass.kt`，id 见 `mlogix/src/compiler/core/pass/PassId.kt`）。各 pass 通过 IR
   交换数据、共享 `CompilerContext`（`mlogix/src/compiler/core/CompilerContext.kt`，实现
-  `mlogix/src/compiler/pipeline/CompilationContext.kt`）。**新增 pass 就加到 `Compiler.compile()` 里那个 `Seq`。**
-  入口按文件：`pipeline.run(sourceFile, context)`（输入 `SourceFile`，输出 `Stmt`）。
-- pass id：`PARSE`、`RESOLUTION`、`DESUGAR`、`TYPE_INFERENCE`、`DATAFLOW`、`EXHAUSTIVENESS`。
-  对应目录在 `mlogix/src/compiler/passes/` 下，其中 `desugar/`、`dataflow/`、`borrowck/` 已搭好但基本为空。
+  `mlogix/src/compiler/pipeline/CompilationContext.kt`）。**新增 pass 就加到 `Compiler.compile()` 里那条 `Pipeline`。**
+  入口按文件：现在按 `PARSING → RESOLUTION → DESUGAR → TYPE_INFERENCE` 执行，输出 `HirProgram`。
+- pass id：`PARSING`、`RESOLUTION`、`DESUGAR`、`TYPE_INFERENCE`、`DATAFLOW`、`EXHAUSTIVENESS`。
+  对应目录在 `mlogix/src/compiler/passes/` 下；`desugar/` 已实现 L0 AST → L1 HIR，`dataflow/`、`borrowck/` 仍基本为空。
+- **HIR（L1）** `mlogix/src/compiler/ir/hir/`：`HirProgram` / `HirStmt` / `HirExpr` / `HirPattern` / `HirLink`，
+  类型推断在 HIR 上运行并把终态写回 `HirExpr.type`；`HirPrinter` 对应 `-dump=hir`（Gradle `:mlogix:compile-hir`）。
+  声明形状与类型参数查询走 `HirDeclIndex`；`Option<T>` 作为 `HirProgram.prelude` 从 RESOLUTION 的
+  `BuiltinOptionInfo` 合成。`Symbol` 只保留 id/name/type/span/typeScheme，**不再有 `values` bag**；
+  RESOLUTION 阶段的成员表是解析期临时数据（`passes/resolution/ResolutionDecls.kt`）。
 - **词法 + 语法（同一 pass）** `mlogix/src/compiler/passes/parsing/`：`Lexer.kt` 把输入切成带 `Span` 的 `Token`；
   `Parser.kt` 构建 `Expr`/`Stmt`；`ParsingPass.kt` 包成 `CompilerPass<SourceMap, Stmt>`。
   **关键设计：Parser 持有 Lexer，通过前瞻缓冲按需实时调用 `Lexer.scanToken()`——绝不预生成完整 token 列表再交给

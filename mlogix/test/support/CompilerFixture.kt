@@ -8,6 +8,9 @@ import mlogix.compiler.core.SourceMap
 import mlogix.compiler.core.token.Token
 import mlogix.compiler.diagnostic.DiagHandler
 import mlogix.compiler.ir.ResolutionResult
+import mlogix.compiler.ir.hir.HirProgram
+import mlogix.compiler.passes.desugar.DesugarPass
+import mlogix.compiler.passes.desugar.Desugarer
 import mlogix.compiler.passes.parsing.Lexer
 import mlogix.compiler.passes.parsing.Parser
 import mlogix.compiler.passes.parsing.ParsingPass
@@ -57,15 +60,25 @@ class CompilerFixture(
         return pipeline.execute(prepared.sourceFile, prepared.sourceFile, PhaseTimer())
     }
 
-    /** 跑完整的 PARSING → RESOLUTION → TYPE_INFERENCE 流水线。 */
+    /** 跑完整的 PARSING → RESOLUTION → DESUGAR → TYPE_INFERENCE 流水线。 */
     fun analyze(source: String): AnalysisResult {
         val prepared = prepare(source)
-        val pipeline: Pipeline<SourceFile, ResolutionResult> =
+        var resolutionResult: ResolutionResult? = null
+        val pipeline: Pipeline<SourceFile, HirProgram> =
             Pipeline.from(ParsingPass(Parser(Lexer(context), context)))
                 .then(Pipeline.from(ResolutionPass(Resolver(context))))
+                .then(
+                    Pipeline<ResolutionResult, ResolutionResult> { resolved, _, _ ->
+                        resolutionResult = resolved
+                        resolved
+                    }
+                )
+                .then(Pipeline.from(DesugarPass(Desugarer(context))))
                 .then(Pipeline.from(TypeInferencePass(TypeInferencer(context))))
 
-        val resolution = pipeline.execute(prepared.sourceFile, prepared.sourceFile, PhaseTimer())
+        val hir = pipeline.execute(prepared.sourceFile, prepared.sourceFile, PhaseTimer())
+        val resolution = resolutionResult
+            ?: error("RESOLUTION 未执行：解析流水线没有产出 ResolutionResult")
         return AnalysisResult(
             source = source,
             sourceFile = prepared.sourceFile,
@@ -73,6 +86,7 @@ class CompilerFixture(
             context = context,
             ast = resolution.ast,
             resolution = resolution,
+            hir = hir,
         )
     }
 

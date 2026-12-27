@@ -1,5 +1,7 @@
 package mlogix.compiler.core
 
+import mlogix.compiler.ir.LayerKind
+
 /**
  * 编译器配置。
  *
@@ -15,6 +17,8 @@ data class CompilerConfig(
     val optimize: Int = 0,
     /** 目标版本 */
     val target: String = "default",
+    /** 需要 dump 的 IR 层（空表示不输出） */
+    val dumpLayers: Set<LayerKind> = emptySet(),
 )
 
 enum class CompilationMode {

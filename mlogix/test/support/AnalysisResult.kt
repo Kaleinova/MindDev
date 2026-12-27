@@ -9,6 +9,7 @@ import mlogix.compiler.core.symbol.SymbolTable
 import mlogix.compiler.core.type.Type
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.ir.ResolutionResult
+import mlogix.compiler.ir.hir.HirProgram
 import mlogix.compiler.pipeline.CompilationContext
 import org.junit.jupiter.api.Assertions.assertNotNull
 
@@ -25,6 +26,8 @@ class AnalysisResult(
     val context: CompilationContext,
     val ast: Stmt,
     val resolution: ResolutionResult,
+    /** 类型推断完成后、表达式已带终态类型的 HIR。 */
+    val hir: HirProgram,
 ) {
     val diagHandler get() = context.diagHandler
     val symbolTable: SymbolTable get() = resolution.symbolTable

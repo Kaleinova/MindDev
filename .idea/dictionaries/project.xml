@@ -2,9 +2,11 @@
   <dictionary name="project">
     <words>
       <w>Maranget</w>
+      <w>decl</w>
       <w>minddev</w>
       <w>mlog</w>
       <w>mlogix</w>
+      <w>stmts</w>
     </words>
   </dictionary>
 </component>

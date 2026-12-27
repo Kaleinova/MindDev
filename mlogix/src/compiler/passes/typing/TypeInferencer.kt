@@ -3,19 +3,18 @@ package mlogix.compiler.passes.typing
 import arc.struct.IntSet
 import arc.struct.ObjectMap
 import arc.struct.Seq
-import mlogix.compiler.ast.Expr
-import mlogix.compiler.ast.Pattern
-import mlogix.compiler.ast.Stmt
 import mlogix.compiler.core.CompilerContext
 import mlogix.compiler.core.SourceFile
 import mlogix.compiler.core.span.Span
-import mlogix.compiler.core.symbol.*
+import mlogix.compiler.core.symbol.DefId
+import mlogix.compiler.core.symbol.Symbol
+import mlogix.compiler.core.symbol.SymbolTable
 import mlogix.compiler.core.token.Token
 import mlogix.compiler.core.token.TokenType
 import mlogix.compiler.core.type.*
 import mlogix.compiler.diagnostic.Diagnostic
 import mlogix.compiler.diagnostic.Diagnostic.SemanticDiag
-import mlogix.compiler.ir.ResolutionResult
+import mlogix.compiler.ir.hir.*
 import mlogix.compiler.passes.exhaustiveness.ExhaustivenessChecker
 import mlogix.compiler.passes.exhaustiveness.MatchCoverage
 import mlogix.compiler.passes.exhaustiveness.VariantInfo
@@ -34,6 +33,7 @@ class TypeInferencer(val context: CompilerContext) {
     private lateinit var sourceFile: SourceFile
     private lateinit var symbolTable: SymbolTable
     private lateinit var solver: TypeSolver
+    private lateinit var decls: HirDeclIndex
     private val constraints = Seq<Constraint>()
 
     /** 当前函数返回上下文栈：期望返回类型 + 函数声明位置（用于 return 不匹配报错的声明方 label） */
@@ -75,6 +75,12 @@ class TypeInferencer(val context: CompilerContext) {
     /** 本次 walk 收集到的 match 覆盖性检查输入（求解后统一检查） */
     private val matchCoverages = Seq<MatchCoverage>(4)
 
+    /**
+     * 符号当前权威、但仍可能含未求解变量的类型（仅本 pass 使用）。
+     * 变量符号的 [Symbol.type] 在求解前可能仍是占位值，写回终态时优先取这里。
+     */
+    private val pendingSymbolTypes = ObjectMap<DefId, Type>()
+
     /** 泛型函数登记表：walk 阶段登记，求解完成后统一重建 TypeScheme（见 [analyze] 末尾） */
     private val genericFns = Seq<GenericFnInfo>(4)
 
@@ -85,12 +91,13 @@ class TypeInferencer(val context: CompilerContext) {
     /**
      * 一个文件 一次分析
      *
-     * @param result Resolver 的输出（作用域树 + 符号表），其中 AST 标识符已带 defId
+     * @param program 已由 DESUGAR 产出的 HIR（名字已全部解析成 DefId）
      * @param sourceFile 当前源文件位置映射
      */
-    fun analyze(result: ResolutionResult, sourceFile: SourceFile) {
+    fun analyze(program: HirProgram, sourceFile: SourceFile) {
         this.sourceFile = sourceFile
-        this.symbolTable = result.symbolTable
+        this.symbolTable = program.symbolTable
+        this.decls = HirDeclIndex(program)
 
         // prepare solver
         solver = TypeSolver(context.diagHandler, sourceFile)
@@ -104,13 +111,11 @@ class TypeInferencer(val context: CompilerContext) {
         structSymbols.clear()
         structTypeParamVars.clear()
         matchCoverages.clear()
+        pendingSymbolTypes.clear()
 
-        // 内置 `Option<T>` 的变体类型需要一个新鲜类型变量，只有求解器能创建；
-        // Resolver 只登记了枚举/变体的**结构**（见 `Resolver.registerBuiltinOption`），这里补类型。
-        registerBuiltinOption(result)
-
-        // walk AST and collect constraints
-        analyzeStmt(result.ast)
+        // walk HIR and collect constraints（prelude 先于用户声明：Option<T> 等内置类型先就绪）
+        for (stmt in program.prelude) analyzeStmt(stmt)
+        for (stmt in program.stmts) analyzeStmt(stmt)
 
         // solve collected constraints
         solver.solveEqualities(constraints)
@@ -133,6 +138,11 @@ class TypeInferencer(val context: CompilerContext) {
             info.symbol.type = solvedBody
         }
 
+        // 表达式类型落到 HIR 上：推断期间记录的是可能含未求解变量的类型，
+        // 求解结束后统一替换成终态。后续 pass（MIR 构建）直接读 HirExpr.type。
+        for (stmt in program.prelude) finalizeTypes(stmt)
+        for (stmt in program.stmts) finalizeTypes(stmt)
+
         // 把求解终态写回符号。
         //
         // walk 阶段写进符号的类型可能是**含未求解变量**的复合结构（`set b = Option.Some("aaa")`
@@ -141,10 +151,9 @@ class TypeInferencer(val context: CompilerContext) {
         // `b` 的类型于是停在 `Option<Var(2)>`，而不是求解后的 `Option<Str>`。
         for (symbol in symbolTable.all()) {
             // 类型参数符号除外——它的类型必须保持为量化变量，供注解 `x: T` 引用
-            if (symbol.values.get(Symbol.TYPE_PARAM_KEY) == true) continue
-            // 符号类型仍是 Unknown 时，待求解的类型挂在 "inferred"（`set a` 之后 `a = ...`、
-            // 未注解形参等写入该槽）；否则符号自身的类型就是权威来源
-            val pending = symbol.values.get("inferred") as? Type
+            if (decls.isTypeParam(symbol.id)) continue
+            // 符号类型仍是 Unknown 时，待求解的类型挂在 [pendingSymbolTypes]；否则符号自身的类型就是权威来源
+            val pending = pendingSymbolTypes.get(symbol.id)
             val current = if (symbol.type == BuiltinType.Unknown && pending != null) pending else symbol.type
             if (current == BuiltinType.Unknown) continue
             // 求解终态仍是类型变量，表示该变量从未被约束（如 `set x = Option.None` 的载荷）：
@@ -152,49 +161,6 @@ class TypeInferencer(val context: CompilerContext) {
             val final = solver.read(current)
             if (final is Type.Var) continue
             symbol.type = final
-            symbol.values.put("final", final)
-        }
-    }
-
-    /**
-     * 内置可空枚举 `Option<T> { Null, Some(T) }` 的类型登记（D26 / R16）。
-     *
-     * 与 [analyzeEnumStmt] 做的是同一件事，只是没有 AST 可走：Resolver 已把枚举符号、
-     * 变体表与变体符号登记好（结构），这里补上类型：
-     * - 枚举类型 `Option<α>`；
-     * - `Null` 是单元变体，类型就是 `Option<α>`；
-     * - `Some` 是 `(α) -> Option<α>`，类型方案量化 `α`，每个访问点实例化成独立的变量
-     *   （`Option.Some(1)` 与 `Option.Some("s")` 互不污染）。
-     *
-     * 同时登记进 [enumSymbols]，让穷尽性检查能按名字 `Option` 反查变体表。
-     * 用户自己再写 `enum Option` 会在 Resolver 报重复定义（prelude 已经有它）。
-     */
-    private fun registerBuiltinOption(result: ResolutionResult) {
-        val optionDefId = result.rootScope.lookup(BuiltinType.Option.name) ?: return
-        val optionSymbol = symbolTable.get(optionDefId) ?: return
-
-        val payloadVar = solver.freshVar()
-        val optionType = BuiltinType.optionOf(payloadVar)
-        optionSymbol.type = optionType
-        enumSymbols.put(optionSymbol.name, optionSymbol)
-        // 诊断用：`Option<Int, Str>` 的 note 要能说明它声明了 1 个类型参数 `T`
-        declaredTypeParamNames.put(optionSymbol.id, Seq.with("T"))
-
-        val variants = optionSymbol.values.get(Symbol.ENUM_VARIANTS_KEY) as? EnumVariants ?: return
-        for (variantName in variants.names()) {
-            val variantSymbol = variants.get(variantName)?.let { symbolTable.get(it) } ?: continue
-            val isPayloadVariant = variantName == BuiltinType.OPTION_SOME_VARIANT
-            val payloadTypes = Seq<Type>(1)
-            if (isPayloadVariant) payloadTypes.add(payloadVar)
-            val variantType: Type =
-                if (payloadTypes.isEmpty) optionType else Type.Func(payloadTypes, optionType)
-            val payloadNames = Seq<String>(payloadTypes.size)
-            for (i in 0 until payloadTypes.size) payloadNames.add("")
-            val payloadOrigins = Seq<TypeOrigin>(payloadTypes.size)
-
-            variantSymbol.type = variantType
-            variantSymbol.typeScheme = TypeScheme(Seq.with(payloadVar), variantType)
-            variantSymbol.values.put(Symbol.VARIANT_PAYLOAD_KEY, VariantPayload(payloadNames, payloadOrigins))
         }
     }
 
@@ -210,15 +176,18 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 注解只支持单一枚举值；`set a : Int | Str` 这类多枚举值仍由 [annotationToType] 报 union-not-supported。
      */
-    private fun analyzeSetVarStmt(stmt: Stmt.SetVar) {
-        val typeAnnotation = stmt.`var` as? Expr.TypeAnnotation
+    private fun analyzeSetVarStmt(stmt: HirStmt.SetVar) {
+        val typeAnnotation = stmt.`var` as? HirExpr.TypeAnnotation
         val declared = typeAnnotation?.let { TypeAnnotation(annotationToType(it), annotationToOrigin(it)) }
         val symbol = unwrapIdentifier(stmt.`var`)?.defId?.let { symbolTable.get(it) }
 
         val assign = stmt.assign
         if (assign == null) {
             // `set a`：符号保持 Unknown；有注解则以注解为准
-            if (declared != null && symbol != null) symbol.type = declared.type
+            if (declared != null && symbol != null) {
+                symbol.type = declared.type
+                stmt.`var`.type = declared.type
+            }
             return
         }
 
@@ -231,14 +200,12 @@ class TypeInferencer(val context: CompilerContext) {
 
         if (symbol == null) return
 
-        // 变量的权威类型：有注解以注解为准，否则以初值推断出的类型为准。它可能含尚未求解的
-        // 类型变量（`set b = Option.Some("aaa")` 得到 `Option<Var(2)>`），所以登记进 "inferred"，
+        // 变量的权威类型：有注解以注解为准，否则以初值推断出的类型为准。
+        // 它可能含尚未求解的类型变量（`set b = Option.Some("aaa")` 得到 `Option<Var(2)>`），
         // 求解后由 [analyze] 末尾的写回阶段读出终态（`Option<Str>`）。
-        // 必须在这里覆盖 "inferred"：上面推断**声明左侧标识符**时已在同一槽留下一个只代表
-        // 「该变量自身」的占位变量，它与初值/注解没有任何约束相连——留着会让写回阶段读到它，
-        // 误判成「该变量仍未解出」而跳过 symbol.type。
+        // 上面推断左值标识符时写入的只是「变量自身」的占位类型，这里必须用权威类型覆盖。
         val authoritative = declared?.type ?: valueR.type
-        if (authoritative != BuiltinType.Unknown) symbol.values.put("inferred", authoritative)
+        if (authoritative != BuiltinType.Unknown) pendingSymbolTypes.put(symbol.id, authoritative)
 
         if (declared != null) {
             // 初值已就地消费期望类型（字面量/数组字面量/变体构造器）时跳过，避免重复报错。
@@ -262,6 +229,9 @@ class TypeInferencer(val context: CompilerContext) {
             // （如 `set a = 1; set b = a` 中 b 能看到 a 已是 Int）
             symbol.type = valueR.type
         }
+        // 左值标识符推断时只能拿到「变量自身」的占位类型（与初值没有约束相连）；
+        // 它的语义类型应与变量声明/初值一致，否则写回 HIR 时会残留未解的 Var。
+        if (authoritative != BuiltinType.Unknown) assign.`var`.type = authoritative
     }
 
     // ========== 模式（match 分支） ==========
@@ -274,11 +244,11 @@ class TypeInferencer(val context: CompilerContext) {
      * - 变体模式：变体所属枚举必须等于被匹配类型（`match 1 { Option.Null -> }` 在此报错），
      *   载荷数量必须相符，载荷模式递归检查（声明方 label 用载荷字段的位置与来源）。
      */
-    private fun checkPattern(pattern: Pattern, expected: ExpectedType, declSpan: Span?) {
+    private fun checkPattern(pattern: HirPattern, expected: ExpectedType, declSpan: Span?) {
         when (pattern) {
-            is Pattern.Wildcard -> Unit
+            is HirPattern.Wildcard -> Unit
 
-            is Pattern.Null -> {
+            is HirPattern.Null -> {
                 // `null` 是 `Option.Null` 的惯用拼写：约束被匹配值必须是 `Option<α>`。
                 // 于是 `match 1 { null => }` 会被类型检查挡住，而不是静默不匹配。
                 constraints.add(
@@ -293,15 +263,15 @@ class TypeInferencer(val context: CompilerContext) {
                 )
             }
 
-            is Pattern.Binding -> {
+            is HirPattern.Binding -> {
                 pattern.name.defId?.let { defId ->
                     symbolTable.get(defId)?.let { symbol -> symbol.type = expected.type }
                 }
             }
 
-            is Pattern.Variant -> {
-                val variant = (pattern.path.field as? Expr.Identifier)?.defId?.let { symbolTable.get(it) }
-                if (variant == null || variant.values.get(Symbol.ENUM_VARIANT_KEY) != true) {
+            is HirPattern.Variant -> {
+                val variant = (pattern.path.field as? HirExpr.Identifier)?.defId?.let { symbolTable.get(it) }
+                if (variant == null || !decls.isEnumVariant(variant.id)) {
                     // Resolver 已报错（没有这个变体 / 枚举名写错）：静默跳过，避免级联
                     return
                 }
@@ -312,7 +282,7 @@ class TypeInferencer(val context: CompilerContext) {
                     Constraint.Equal(enumType, expected.type, pattern.path.span, declSpan, null, expected.origin)
                 )
 
-                val payload = variant.values.get(Symbol.VARIANT_PAYLOAD_KEY) as? VariantPayload
+                val payload = decls.enumVariantNode(variant.id)?.payload
                 if (payloadTypes.size != pattern.args.size) {
                     error(
                         bundle.format("diag.pattern-payload-count", variant.name, payloadTypes.size, pattern.args.size)
@@ -343,42 +313,32 @@ class TypeInferencer(val context: CompilerContext) {
             else -> return null
         }
         val enumSymbol = enumSymbols.get(con.name) ?: return null
-        val variants = enumSymbol.values.get(Symbol.ENUM_VARIANTS_KEY) as? EnumVariants ?: return null
+        val enumNode = decls.enumNode(enumSymbol.id) ?: return null
         val args = (solved as? Type.App)?.args ?: Seq<Type>(0)
 
-        val names = variants.names()
-        val infos = Seq<VariantInfo>(names.size)
-        for (name in names) {
-            val variantSymbol = variants.get(name)?.let { symbolTable.get(it) } ?: continue
+        val infos = Seq<VariantInfo>(enumNode.variants.size)
+        for (variant in enumNode.variants) {
+            val variantSymbol = variant.name.defId?.let { symbolTable.get(it) } ?: continue
             val constructor = variantSymbol.typeScheme.instantiateWith(args) { solver.freshVar() }
             val payloadTypes = (constructor as? Type.Func)?.params ?: Seq<Type>(0)
-            infos.add(VariantInfo(name, payloadTypes))
+            infos.add(VariantInfo(identifierNameOf(variant.name), payloadTypes))
         }
         return infos
     }
 
-    private fun analyzeStmt(stmt: Stmt?) {
+    private fun analyzeStmt(stmt: HirStmt?) {
         if (stmt == null) return
         when (stmt) {
-            is Stmt.Program -> {
-                // program: process each top-level statement
+            is HirStmt.Block -> {
                 for (s in stmt.stmts) analyzeStmt(s)
             }
 
-            is Stmt.Use -> {
-                // imports / use ignored by current analyzer
-            }
-
-            is Stmt.Block -> {
-                for (s in stmt.stmts) analyzeStmt(s)
-            }
-
-            is Stmt.ExprStmt -> {
+            is HirStmt.ExprStmt -> {
                 val expr = inferExpr(stmt.expr)
                 constraints.addAll(expr.constraints)
             }
 
-            is Stmt.If -> {
+            is HirStmt.If -> {
                 val cond = inferExpr(stmt.condition)
                 constraints.addAll(cond.constraints)
                 constraints.add(Constraint.Equal(cond.type, BuiltinType.Bool, stmt.condition.span))
@@ -386,12 +346,12 @@ class TypeInferencer(val context: CompilerContext) {
                 analyzeStmt(stmt.elseBranch)
             }
 
-            is Stmt.Match -> {
+            is HirStmt.Match -> {
                 val scrutinee = inferExpr(stmt.scrutinee)
                 constraints.addAll(scrutinee.constraints)
 
                 stmt.branches?.let { branches ->
-                    val arms = Seq<Pattern>(branches.size)
+                    val arms = Seq<HirPattern>(branches.size)
                     val expected = ExpectedType(scrutinee.type, scrutinee.origin)
                     for ((_, pattern, body) in branches) {
                         checkPattern(pattern, expected, stmt.scrutinee.span)
@@ -413,30 +373,28 @@ class TypeInferencer(val context: CompilerContext) {
                 }
             }
 
-            is Stmt.For -> {
-                // flag 是循环标签，不是变量，不推断
-                stmt.varDecl?.let { val r = inferExpr(it); constraints.addAll(r.constraints) }
-                stmt.expr?.let { val r = inferExpr(it); constraints.addAll(r.constraints) }
+            is HirStmt.Loop -> {
+                // 标号不是变量，不推断；循环形态由 DESUGAR 归一化，这里按形态检查
+                stmt.binding?.let { val r = inferExpr(it); constraints.addAll(r.constraints) }
+                stmt.source?.let { val r = inferExpr(it); constraints.addAll(r.constraints) }
+                if (stmt.kind == LoopKind.WHILE) {
+                    val condition = stmt.condition ?: HirExpr.Dummy(stmt.span)
+                    val cond = inferExpr(condition)
+                    constraints.addAll(cond.constraints)
+                    constraints.add(Constraint.Equal(cond.type, BuiltinType.Bool, condition.span))
+                }
                 analyzeStmt(stmt.body)
             }
 
-            is Stmt.While -> {
-                // flag 是循环标签，不推断
-                val cond = inferExpr(stmt.expr)
-                constraints.addAll(cond.constraints)
-                constraints.add(Constraint.Equal(cond.type, BuiltinType.Bool, stmt.expr.span))
-                analyzeStmt(stmt.body)
-            }
-
-            is Stmt.Break, is Stmt.Continue -> {
+            is HirStmt.Break, is HirStmt.Continue -> {
                 // nothing
             }
 
-            is Stmt.Fn -> {
+            is HirStmt.Fn -> {
                 analyzeFnStmt(stmt)
             }
 
-            is Stmt.Return -> {
+            is HirStmt.Return -> {
                 if (returnContextStack.isEmpty) {
                     stmt.expr?.let { val r = inferExpr(it); constraints.addAll(r.constraints) }
                     return
@@ -465,7 +423,7 @@ class TypeInferencer(val context: CompilerContext) {
                 }
             }
 
-            is Stmt.Assign -> {
+            is HirStmt.Assign -> {
                 // analyze both sides
                 val lr = inferExpr(stmt.`var`)
                 constraints.addAll(lr.constraints)
@@ -483,7 +441,7 @@ class TypeInferencer(val context: CompilerContext) {
                             var leftType: Type = symbol.type
                             if (leftType == BuiltinType.Unknown) {
                                 leftType = solver.freshVar()
-                                symbol.values.put("inferred", leftType)
+                                pendingSymbolTypes.put(symbol.id, leftType)
                             }
                             // 使用方=实际 RHS 类型（label 于 RHS 处），声明方=变量声明类型（label 于符号声明处）
                             constraints.add(Constraint.Equal(valueR.type, leftType, stmt.value.span, symbol.span))
@@ -493,29 +451,26 @@ class TypeInferencer(val context: CompilerContext) {
                 // TODO non-identifier LHS (e.g. indexing, field access): subexpressions already analyzed above.
             }
 
-            is Stmt.SetVar -> {
+            is HirStmt.SetVar -> {
                 analyzeSetVarStmt(stmt)
             }
 
-            is Stmt.Enum -> {
+            is HirStmt.Enum -> {
                 analyzeEnumStmt(stmt)
             }
 
-            is Stmt.Struct -> {
+            is HirStmt.Struct -> {
                 analyzeStructStmt(stmt)
             }
 
-            else -> {
-                // unhandled statement kinds
-            }
         }
     }
 
     /**
      * 返回值声明（`stmt.results`）→ 声明方信息（类型 + 来源树 + 声明 span）；没有声明时返回 null。
      *
-     * 语法与建模的对应关系（返回值声明在解析期已被展平成 [Stmt.Fn.results] 的元素列表）：
-     * - 具名结果 `-> r : Int`：元素是 [Expr.TypeAnnotation]，类型取冒号后的类型表达式（`r` 只是结果名，
+     * 语法与建模的对应关系（返回值声明在解析期已被展平成 [HirStmt.Fn.results] 的元素列表）：
+     * - 具名结果 `-> r : Int`：元素是 [HirExpr.TypeAnnotation]，类型取冒号后的类型表达式（`r` 只是结果名，
      *   不参与类型构造）；
      * - 裸写结果 `-> Int`、`-> T`、`-> Array<Int>`：元素本身就是类型表达式（`?` 由解析期合成为
      *   `Null` 标识符，走同一条路）；
@@ -526,14 +481,14 @@ class TypeInferencer(val context: CompilerContext) {
      * 来源树按 [TypeOrigin] 的下标约定与类型同构：单结果是该结果类型表达式的来源，
      * 多结果是以整段声明为根、各分量为子项的来源树，于是元素级失配能下钻到出错的那个结果上。
      */
-    private fun resultDeclarationOf(stmt: Stmt.Fn): ResultDeclaration? {
+    private fun resultDeclarationOf(stmt: HirStmt.Fn): ResultDeclaration? {
         val results = stmt.results ?: return null
         if (results.isEmpty) return null
 
         val types = Seq<Type>(results.size)
         val origins = Seq<TypeOrigin>(results.size)
         for (result in results) {
-            if (result is Expr.TypeAnnotation) {
+            if (result is HirExpr.TypeAnnotation) {
                 // 具名结果：类型是冒号后的类型表达式（多个枚举值由 annotationToType 报「暂不支持」）
                 types.add(annotationToType(result))
                 origins.add(annotationToOrigin(result))
@@ -565,11 +520,11 @@ class TypeInferencer(val context: CompilerContext) {
      * 非泛型函数维持既有行为：形参为 fresh 变量 + Equal(注解) 约束（调用处声明方 label 定位依赖它）。
      *
      * 形参/返回值类型注解的职责分工：
-     * - Resolver 已把注解中的类型名解析为 [DefId]（填在 [Expr.Identifier.defId]）；
+     * - Resolver 已把注解中的类型名解析为 [DefId]（填在 [HirExpr.Identifier.defId]）；
      * - 本方法只做「已解析注解表达式 → [Type]」的转换（[annotationToType]）；
      * - [TypeSolver] 只负责求解，不做名字解析、不做类型构造。
      */
-    private fun analyzeFnStmt(stmt: Stmt.Fn) {
+    private fun analyzeFnStmt(stmt: HirStmt.Fn) {
         val fnSymbol = stmt.defId?.let { symbolTable.get(it) }
         if (fnSymbol == null) {
             // 无名函数或解析失败：仍尝试分析函数体
@@ -602,7 +557,7 @@ class TypeInferencer(val context: CompilerContext) {
         val paramDeclInfo = Seq<TypeAnnotation>(stmt.params?.size ?: 0)
         stmt.params?.let { params ->
             for (p in params) {
-                if (p is Expr.TypeAnnotation) {
+                if (p is HirExpr.TypeAnnotation) {
                     val declType = annotationToType(p)
                     paramDeclInfo.add(TypeAnnotation(declType, annotationToOrigin(p)))
                     if (isGeneric) {
@@ -667,7 +622,6 @@ class TypeInferencer(val context: CompilerContext) {
                 signatureFreeVars(fnSymbol.type, typeParamVars),
             )
             fnSymbol.typeScheme = TypeScheme(quantified, fnSymbol.type)
-            fnSymbol.values.put(Symbol.TYPE_PARAM_COUNT_KEY, typeParamVars.size)
             genericFns.add(GenericFnInfo(fnSymbol, typeParamVars, envFreeVars()))
             typeParamStack.add(typeParamVars)
         }
@@ -707,7 +661,7 @@ class TypeInferencer(val context: CompilerContext) {
      * - 类型方案 `∀T. (T) -> Option<T>` 让每个访问点实例化出独立的类型变量（多态，
      *   与泛型函数同机制），因此 `Option.Some(1)` 与 `Option.Some("s")` 互不干扰。
      */
-    private fun analyzeEnumStmt(stmt: Stmt.Enum) {
+    private fun analyzeEnumStmt(stmt: HirStmt.Enum) {
         val enumSymbol = stmt.defId?.let { symbolTable.get(it) } ?: return
 
         // 泛型形参：每个类型参数分配 fresh 变量并写入类型参数符号（与泛型函数一致）
@@ -756,7 +710,7 @@ class TypeInferencer(val context: CompilerContext) {
             variantSymbol.type = variantType
             // 类型方案：量化的类型参数在每个访问点实例化为 fresh 变量
             variantSymbol.typeScheme = TypeScheme(typeParamVars, variantType)
-            variantSymbol.values.put(Symbol.VARIANT_PAYLOAD_KEY, VariantPayload(payloadNames, payloadOrigins))
+            variant.payload = VariantPayload(payloadNames, payloadOrigins)
         }
     }
 
@@ -772,7 +726,7 @@ class TypeInferencer(val context: CompilerContext) {
      * - **方法**：类型为 `(接收者, 形参...) -> 结果`（接收者由 Resolver 放在形参首位），
      *   类型方案量化结构体声明的类型参数 + 方法自己的类型参数，调用点实例化。
      */
-    private fun analyzeStructStmt(stmt: Stmt.Struct) {
+    private fun analyzeStructStmt(stmt: HirStmt.Struct) {
         val structSymbol = stmt.defId?.let { symbolTable.get(it) } ?: return
 
         // 泛型形参：每个类型参数分配 fresh 变量并写入类型参数符号（与泛型枚举一致）。
@@ -802,41 +756,19 @@ class TypeInferencer(val context: CompilerContext) {
         structSymbol.type = structType
         structSymbols.put(structSymbol.name, structSymbol)
 
-        // 字段：声明信息（名字/DefId/位置/来源）由 Resolver 备好，这里只填类型
-        val declaredTable = structSymbol.values.get(Symbol.STRUCT_FIELD_TABLE_KEY) as? StructFieldTable
+        // 字段：声明节点已在 HIR 中；这里把语义类型与来源写回字段节点
         val fieldTypes = Seq<Type>(stmt.fields.size)
-        val fieldDefaults = Seq<Expr?>(stmt.fields.size)
-        val fieldSpans = Seq<Span>(stmt.fields.size)
-        val fieldOrigins = Seq<TypeOrigin>(stmt.fields.size)
         for (field in stmt.fields) {
             val (fieldType, fieldOrigin) = analyzeStructField(field)
+            field.semanticType = fieldType
+            field.typeOrigin = fieldOrigin
             fieldTypes.add(fieldType)
-            fieldDefaults.add(field.default)
-            fieldSpans.add(field.name.span)
-            fieldOrigins.add(fieldOrigin)
             field.defId?.let { defId -> symbolTable.get(defId)?.let { it.type = fieldType } }
         }
-        structSymbol.values.put(
-            Symbol.STRUCT_FIELD_TABLE_KEY,
-            StructFieldTable(
-                declaredTable?.names ?: Seq(0),
-                declaredTable?.defIds ?: Seq(0),
-                fieldSpans,
-                fieldOrigins,
-            ),
-        )
-        structSymbol.values.put(Symbol.STRUCT_FIELD_TYPES_KEY, StructFieldTypes(fieldTypes, fieldDefaults))
 
         val constructorType: Type =
             if (fieldTypes.isEmpty) structType else Type.Func(fieldTypes, structType)
         structSymbol.typeScheme = TypeScheme(typeParamVars, constructorType)
-        // 类型方案按调用点实例化：声明了几个类型参数就量化几个
-        // （`Wrapper(1)` / `Wrapper("s")` 各自实例化，互不污染）
-        structSymbol.values.put(Symbol.TYPE_PARAM_COUNT_KEY, typeParamVars.size)
-        // 构造器标记：值位置读结构体名时构造器（`set f = Point` 的 `f` 是函数），
-        // 而不是结构体本身。**不能**只看类型方案是否量化了变量——非泛型结构体的方案
-        // 也可能量化（字段类型含结构体自己声明的 `T` 时），那会把结构体名误判成函数值
-        structSymbol.values.put(Symbol.STRUCT_CONSTRUCTOR_KEY, true)
 
         // 方法：左值（符号）已由 Resolver 登记，这里补类型方案与函数体检查
         for (method in stmt.methods) analyzeStructFnStmt(method, structSymbol, typeParamVars)
@@ -847,7 +779,7 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 两者都缺时 Parser 已报「字段需要类型或默认值」，这里返回 [BuiltinType.Dummy] 抑制级联。
      */
-    private fun analyzeStructField(field: Stmt.Struct.StructField): Pair<Type, TypeOrigin> {
+    private fun analyzeStructField(field: HirStmt.Struct.StructField): Pair<Type, TypeOrigin> {
         field.type?.let { return annotationToType(it) to annotationToOrigin(it) }
         val default = field.default
             ?: return BuiltinType.Dummy to TypeOrigin(field.name.span)
@@ -869,7 +801,7 @@ class TypeInferencer(val context: CompilerContext) {
      * - 方法符号先压栈登记到泛型表，求解后重建类型方案（与泛型函数一致）。
      */
     private fun analyzeStructFnStmt(
-        method: Stmt.Fn,
+        method: HirStmt.Fn,
         structSymbol: Symbol,
         structTypeParams: Seq<Type.Var>,
     ) {
@@ -923,7 +855,7 @@ class TypeInferencer(val context: CompilerContext) {
                     paramDeclInfo.add(TypeAnnotation(selfType, TypeOrigin(p.span)))
                     continue
                 }
-                if (p is Expr.TypeAnnotation) {
+                if (p is HirExpr.TypeAnnotation) {
                     val declType = annotationToType(p)
                     paramDeclInfo.add(TypeAnnotation(declType, annotationToOrigin(p)))
                     if (isGeneric) {
@@ -973,7 +905,6 @@ class TypeInferencer(val context: CompilerContext) {
                 signatureFreeVars(methodSymbol.type, allTypeParamVars),
             )
             methodSymbol.typeScheme = TypeScheme(quantified, methodSymbol.type)
-            methodSymbol.values.put(Symbol.TYPE_PARAM_COUNT_KEY, methodTypeParamVars.size)
             genericFns.add(GenericFnInfo(methodSymbol, allTypeParamVars, envFreeVars()))
             typeParamStack.add(allTypeParamVars)
         }
@@ -997,7 +928,7 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 变量的来源就是它的使用位置：作为「使用方」下钻到最里层时，label 指向这里的引用。
      */
-    private fun inferIdentifier(expr: Expr.Identifier): InferResult {
+    private fun inferIdentifier(expr: HirExpr.Identifier): InferResult {
         val origin = TypeOrigin(expr.span)
         val defId = expr.defId
         if (defId == null) {
@@ -1006,26 +937,26 @@ class TypeInferencer(val context: CompilerContext) {
             return InferResult(BuiltinType.Dummy, Seq(0), origin)
         }
         val symbol = symbolTable.get(defId) ?: return InferResult(BuiltinType.Unknown, Seq(0), origin)
-        if (symbol.values.get(Symbol.TYPE_PARAM_KEY) == true) {
+        if (decls.isTypeParam(symbol.id)) {
             // 类型参数只能出现在类型位置（注解/类型实参），不能作为值使用
             error(bundle.format("diag.type-param-as-value", symbol.name))
                 .label(expr, "")
             return InferResult(BuiltinType.Dummy, Seq(0), origin)
         }
-        if (symbol.values.get(Symbol.ENUM_KEY) == true) {
+        if (decls.isEnum(symbol.id)) {
             // 枚举类型名只能用来访问变体（`Color.Red`），不能当值；变体的类型就是枚举类型
             error(bundle.format("diag.enum-as-value", symbol.name))
                 .label(expr, bundle.format("diag.enum-as-value.help", symbol.name))
             return InferResult(BuiltinType.Dummy, Seq(0), origin)
         }
-        if (symbol.values.get(Symbol.STRUCT_CONSTRUCTOR_KEY) == true) {
+        if (decls.isStruct(symbol.id)) {
             // 结构体名在值位置是**构造器**：`set f = Point` 得到函数值，`Point(1.0, 2.0)` 得到实例。
             // 每个访问点独立实例化：`Wrapper(1)` 与 `Wrapper("s")` 互不污染。
             //
             // 无字段结构体（`struct None`）的构造器是**常量**（结果类型就是它自己），
             // 允许它当值等于允许把类型名当值用（`set p = None` 与 `set p : None = None` 都成立），
             // 也就绕过了「构造必须显式写出来」的一致性——故这里报错，要求写 `None()`
-            if (structFieldTypesOf(symbol).count == 0) {
+            if (decls.structNode(symbol.id)?.fields?.isEmpty() == true) {
                 error(bundle.format("diag.struct-unit-as-value", symbol.name))
                     .label(expr, bundle.format("diag.struct-unit-as-value.help", symbol.name))
                 return InferResult(BuiltinType.Dummy, Seq(0), origin)
@@ -1040,7 +971,7 @@ class TypeInferencer(val context: CompilerContext) {
         // 每次引用得到独立的类型变量（多态）。
         val explicitGenerics = expr.generics
         val hasExplicit = !explicitGenerics.isEmpty
-        val declaredCount = symbol.values.get(Symbol.TYPE_PARAM_COUNT_KEY) as? Int ?: 0
+        val declaredCount = decls.typeParamCountOf(symbol.id)
         if (!symbol.typeScheme.typeVars.isEmpty || declaredCount != 0 || hasExplicit) {
             return InferResult(instantiateScheme(symbol, expr, declaredCount), Seq(0), origin)
         }
@@ -1048,7 +979,7 @@ class TypeInferencer(val context: CompilerContext) {
         if (ty == BuiltinType.Unknown) {
             // create type variable to be inferred
             ty = solver.freshVar()
-            symbol.values.put("inferred", ty)
+            pendingSymbolTypes.put(symbol.id, ty)
         }
         return InferResult(ty, Seq(0), origin)
     }
@@ -1109,8 +1040,8 @@ class TypeInferencer(val context: CompilerContext) {
      * 变体载荷字段的类型来源（与 [variantFieldToType] 同构）：
      * 结构体变体取冒号后类型表达式的来源（`height: Num` → `Num`），元组变体取类型表达式本身。
      */
-    private fun variantFieldOrigin(field: Expr): TypeOrigin = when (field) {
-        is Expr.TypeAnnotation -> annotationToOrigin(field)
+    private fun variantFieldOrigin(field: HirExpr): TypeOrigin = when (field) {
+        is HirExpr.TypeAnnotation -> annotationToOrigin(field)
         else -> variantToOrigin(field)
     }
 
@@ -1119,11 +1050,11 @@ class TypeInferencer(val context: CompilerContext) {
      * - 结构体变体字段是 `名称 : 类型` 注解 → [annotationToType]；
      * - 元组变体字段本身就是类型表达式 → [typeArgToType]。
      */
-    private fun variantFieldToType(field: Expr): Type = when (field) {
-        is Expr.TypeAnnotation -> annotationToType(field)
-        is Expr.Identifier -> typeArgToType(field)
+    private fun variantFieldToType(field: HirExpr): Type = when (field) {
+        is HirExpr.TypeAnnotation -> annotationToType(field)
+        is HirExpr.Identifier -> typeArgToType(field)
 
-        is Expr.Tuple -> {
+        is HirExpr.Tuple -> {
             val elements = Seq<Type>(field.elements.size)
             for (element in field.elements) elements.add(variantFieldToType(element))
             Type.TupleType(elements)
@@ -1133,17 +1064,17 @@ class TypeInferencer(val context: CompilerContext) {
     }
 
     /** 变体载荷字段名（仅诊断用）；元组变体字段没有名字 */
-    private fun variantFieldNameOf(field: Expr): String = when (field) {
-        is Expr.TypeAnnotation -> (field.expr as? Expr.Identifier)?.let { identifierNameOf(it) } ?: ""
-        is Expr.Identifier -> identifierNameOf(field)
+    private fun variantFieldNameOf(field: HirExpr): String = when (field) {
+        is HirExpr.TypeAnnotation -> (field.expr as? HirExpr.Identifier)?.let { identifierNameOf(it) } ?: ""
+        is HirExpr.Identifier -> identifierNameOf(field)
         else -> ""
     }
 
-    private fun identifierNameOf(identifier: Expr.Identifier): String =
+    private fun identifierNameOf(identifier: HirExpr.Identifier): String =
         (identifier.token.literal as? String) ?: identifier.token.type.toString()
 
     /** 声明的类型参数名（`enum Option<T, E>` → `[T, E]`），供诊断说明声明处 */
-    private fun typeParamNamesOf(typeParams: Seq<Expr.Identifier>): Seq<String> {
+    private fun typeParamNamesOf(typeParams: Seq<HirExpr.Identifier>): Seq<String> {
         val names = Seq<String>(typeParams.size)
         for (typeParam in typeParams) names.add(identifierNameOf(typeParam))
         return names
@@ -1152,32 +1083,32 @@ class TypeInferencer(val context: CompilerContext) {
     /**
      * 若 [expr] 是「枚举名.变体」访问（`field` 的 [DefId] 由 Resolver 填为变体符号），返回变体符号。
      */
-    private fun enumVariantSymbolOf(expr: Expr?): Symbol? {
-        val get = expr as? Expr.Get ?: return null
-        val fieldIdent = get.field as? Expr.Identifier ?: return null
+    private fun enumVariantSymbolOf(expr: HirExpr?): Symbol? {
+        val get = expr as? HirExpr.Get ?: return null
+        val fieldIdent = get.field as? HirExpr.Identifier ?: return null
         val symbol = fieldIdent.defId?.let { symbolTable.get(it) } ?: return null
-        return if (symbol.values.get(Symbol.ENUM_VARIANT_KEY) == true) symbol else null
+        return if (decls.isEnumVariant(symbol.id)) symbol else null
     }
 
     /** [expr] 是解析到枚举类型符号的标识符时返回该符号 */
-    private fun enumTypeSymbolOf(expr: Expr?): Symbol? {
-        val ident = expr as? Expr.Identifier ?: return null
+    private fun enumTypeSymbolOf(expr: HirExpr?): Symbol? {
+        val ident = expr as? HirExpr.Identifier ?: return null
         val symbol = ident.defId?.let { symbolTable.get(it) } ?: return null
-        return if (symbol.values.get(Symbol.ENUM_KEY) == true) symbol else null
+        return if (decls.isEnum(symbol.id)) symbol else null
     }
 
     /**
      * 按访问点实例化变体构造器：类型实参来自 `枚举名<T, ...>.变体`。
      * 数量不符时复用 [diag.explicit-type-arg-count] 并回退为全推断（继续编译）。
      */
-    private fun instantiateVariant(variantSymbol: Symbol, at: Expr, explicitArgs: Seq<Expr.Identifier>?): Type {
+    private fun instantiateVariant(variantSymbol: Symbol, at: HirExpr, explicitArgs: Seq<HirExpr.Identifier>?): Type {
         val declaredCount = variantSymbol.typeScheme.typeVars.size
         val argCount = explicitArgs?.size ?: 0
         if (argCount != 0 && argCount != declaredCount) {
             // label 只圈住写出类型实参的那一段（`Option<Int, Str>`），
             // 而不是整个变体访问（`Option<Int, Str>.Some`）
-            val typeArgSite: Expr = (at as? Expr.Get)?.obj ?: at
-            val ownerDefId = (typeArgSite as? Expr.Identifier)?.defId
+            val typeArgSite: HirExpr = (at as? HirExpr.Get)?.obj ?: at
+            val ownerDefId = (typeArgSite as? HirExpr.Identifier)?.defId
             val diagnostic = error(bundle.format("diag.explicit-type-arg-count", declaredCount, argCount))
                 .label(typeArgSite, bundle.format("diag.explicit-type-arg-count.help", declaredCount))
             noteTypeParamSource(diagnostic, ownerDefId, declaredCount)
@@ -1207,11 +1138,11 @@ class TypeInferencer(val context: CompilerContext) {
      */
     private fun labelExtraTypeArgs(
         diagnostic: Diagnostic,
-        explicitArgs: Seq<Expr.Identifier>?,
+        explicitArgs: Seq<HirExpr.Identifier>?,
         declaredCount: Int,
     ) {
         if (explicitArgs == null) return
-        val extras = Seq<Expr.Identifier>(0)
+        val extras = Seq<HirExpr.Identifier>(0)
         for ((i, arg) in explicitArgs.withIndex()) {
             if (i >= declaredCount) extras.add(arg)
         }
@@ -1259,10 +1190,10 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 无字段结构体（`struct None`）同样有构造器：`None()` 是零实参构造，产出该结构体的值。
      */
-    private fun structConstructorOf(callee: Expr?): Symbol? {
-        val ident = callee as? Expr.Identifier ?: return null
+    private fun structConstructorOf(callee: HirExpr?): Symbol? {
+        val ident = callee as? HirExpr.Identifier ?: return null
         val symbol = ident.defId?.let { symbolTable.get(it) } ?: return null
-        if (symbol.values.get(Symbol.STRUCT_KEY) != true) return null
+        if (!decls.isStruct(symbol.id)) return null
         return symbol
     }
 
@@ -1327,33 +1258,26 @@ class TypeInferencer(val context: CompilerContext) {
         Type.Unknown, Type.Dummy -> type
     }
 
-    /** 结构体的字段类型与默认值（按声明顺序）；不是已分析的结构体时为空表 */
-    private fun structFieldTypesOf(structSymbol: Symbol): StructFieldTypes {
-        return structSymbol.values.get(Symbol.STRUCT_FIELD_TYPES_KEY) as? StructFieldTypes
-            ?: StructFieldTypes(Seq(0), Seq(0))
-    }
-
     /**
      * 成员符号（字段 / 方法）是否是**实例成员**访问（`p.x`、`p.dist`）。
      *
      * 判定只依赖「成员符号带结构体成员标记」——Resolver 只会在「左侧是值」或方法体内隐式接收者
      * 这两种情况下填这种 DefId；类型名上的成员（`Point.x`）已在 Resolver 报错。
      */
-    private fun instanceMemberOf(memberExpr: Expr?): Symbol? {
-        val fieldIdent = ((memberExpr as? Expr.Get)?.field as? Expr.Identifier) ?: return null
+    private fun instanceMemberOf(memberExpr: HirExpr?): Symbol? {
+        val fieldIdent = ((memberExpr as? HirExpr.Get)?.field as? HirExpr.Identifier) ?: return null
         val defId = fieldIdent.defId ?: return null
         // 已按接收者类型查过、确认不是成员：不再当成员，也不再重查（见 [resolveInstanceMember]）
         if (defId == ALREADY_RESOLVED_MEMBER) return null
         val symbol = symbolTable.get(defId) ?: return null
-        val isMember = symbol.values.get(Symbol.STRUCT_FIELD_KEY) == true ||
-                symbol.values.get(Symbol.STRUCT_METHOD_KEY) == true
+        val isMember = decls.isStructField(defId) || decls.isStructMethod(defId)
         return if (isMember) symbol else null
     }
 
     /** 若 [callee] 是实例方法（`p.dist`），返回该方法符号；字段或非成员返回 null */
-    private fun instanceMethodOf(callee: Expr?): Symbol? {
+    private fun instanceMethodOf(callee: HirExpr?): Symbol? {
         val member = instanceMemberOf(callee) ?: return null
-        return if (member.values.get(Symbol.STRUCT_METHOD_KEY) == true) member else null
+        return if (decls.isStructMethod(member.id)) member else null
     }
 
     /**
@@ -1362,8 +1286,8 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * @return 解析出的成员符号；无法解析（接收者不是结构体 / 成员不存在）时返回 null
      */
-    private fun resolveInstanceMember(get: Expr.Get): Symbol? {
-        val memberIdent = get.field as? Expr.Identifier ?: return null
+    private fun resolveInstanceMember(get: HirExpr.Get): Symbol? {
+        val memberIdent = get.field as? HirExpr.Identifier ?: return null
         // 已经查过一次（含「不是成员」的负标记）：不重查、不重复报错
         if (memberIdent.defId != null) return null
         val memberName = identifierNameOf(memberIdent)
@@ -1379,8 +1303,8 @@ class TypeInferencer(val context: CompilerContext) {
             }
             return null
         }
-        val fields = structSymbol.values.get(Symbol.STRUCT_FIELDS_KEY) as? StructFields
-        val methods = structSymbol.values.get(Symbol.STRUCT_METHODS_KEY) as? StructMethods
+        val fields = decls.structFieldIds(structSymbol.id)
+        val methods = decls.structMethodIds(structSymbol.id)
         val memberDefId = fields?.get(memberName) ?: methods?.get(memberName)
         if (memberDefId != null) {
             memberIdent.defId = memberDefId
@@ -1389,7 +1313,11 @@ class TypeInferencer(val context: CompilerContext) {
         error(bundle.format("diag.no-such-member", structSymbol.name, memberName))
             .label(
                 memberIdent,
-                bundle.format("diag.no-such-member.help", structSymbol.name, memberNamesText(fields, methods)),
+                bundle.format(
+                    "diag.no-such-member.help",
+                    structSymbol.name,
+                    memberNamesText(decls.structNode(structSymbol.id)),
+                ),
             )
         // 标记「已按接收者类型查过」：同一节点可能被推断两次（如方法调用先解析被调用者、
         // 再推断整条调用），打上「非成员」的负标记后第二次不再重复报错
@@ -1401,11 +1329,17 @@ class TypeInferencer(val context: CompilerContext) {
     private val ALREADY_RESOLVED_MEMBER = DefId(-1)
 
     /** 结构体全部成员名（字段在前、方法在后），用于「没有这个成员」的诊断 */
-    private fun memberNamesText(fields: StructFields?, methods: StructMethods?): String {
-        val names = Seq<String>((fields?.names()?.size ?: 0) + (methods?.names()?.size ?: 0))
-        fields?.names()?.let { names.addAll(it) }
-        methods?.names()?.let { names.addAll(it) }
+    private fun memberNamesText(struct: HirStmt.Struct?): String {
+        if (struct == null) return ""
+        val names = Seq<String>(struct.fields.size + struct.methods.size)
+        for (field in struct.fields) names.add(identifierNameOf(field.name))
+        for (method in struct.methods) names.add(memberNameOf(method))
         return names.toString(", ")
+    }
+
+    private fun memberNameOf(method: HirStmt.Fn): String {
+        val name = method.name ?: return ""
+        return (name.literal as? String) ?: name.type.toString()
     }
 
     /**
@@ -1428,21 +1362,22 @@ class TypeInferencer(val context: CompilerContext) {
      *   并把期望的类型实参下推到对应字段实参，于是错误就地报在出错的那个实参上。
      */
     private fun inferStructCall(
-        call: Expr.Call,
+        call: HirExpr.Call,
         structSymbol: Symbol,
         expected: ExpectedType?,
     ): InferResult {
-        val explicitArgs = (call.callee as? Expr.Identifier)?.generics
+        val structNode = decls.structNode(structSymbol.id)
+            ?: return InferResult(BuiltinType.Dummy, Seq(0))
         val constructorType = instantiateScheme(
             structSymbol,
-            call.callee as Expr.Identifier,
-            structSymbol.values.get(Symbol.TYPE_PARAM_COUNT_KEY) as? Int ?: 0,
+            call.callee as HirExpr.Identifier,
+            decls.typeParamCountOf(structSymbol.id),
         )
         val parameterTypes = (constructorType as? Type.Func)?.params ?: Seq(0)
         val structType = (constructorType as? Type.Func)?.result ?: constructorType
-        val fieldInfo = structFieldTypesOf(structSymbol)
-        val fieldTypes = fieldInfo.types
-        val fieldTable = structSymbol.values.get(Symbol.STRUCT_FIELD_TABLE_KEY) as? StructFieldTable
+        val fieldTypes = Seq<Type>(structNode.fields.size)
+        for (field in structNode.fields) fieldTypes.add(field.semanticType ?: BuiltinType.Dummy)
+        val fieldNamesText = structNode.fields.joinToString(", ") { identifierNameOf(it.name) }
 
         val structApp = structType as? Type.App
         val expectedApp = expected?.type as? Type.App
@@ -1459,25 +1394,26 @@ class TypeInferencer(val context: CompilerContext) {
         val combined = Seq<Constraint>(0)
         if (call.args.size > fieldTypes.size) {
             error(bundle.format("diag.struct-field-count", structSymbol.name, fieldTypes.size, call.args.size))
-                .label(call, bundle.format("diag.struct-fields", structSymbol.name, fieldTable?.namesText() ?: ""))
+                .label(call, bundle.format("diag.struct-fields", structSymbol.name, fieldNamesText))
         }
         // 缺字段：只有「无默认值」的字段必须写出来；有默认值的字段可按尾部省略
         var missingReported = false
-        for (i in 0 until fieldInfo.count) {
-            if (i >= call.args.size && fieldInfo.defaultAt(i) == null) {
+        for (i in 0 until structNode.fields.size) {
+            if (i >= call.args.size && structNode.fields.get(i).default == null) {
                 if (!missingReported) {
+                    val missingField = structNode.fields.get(i)
                     error(
                         bundle.format(
                             "diag.struct-missing-field",
                             structSymbol.name,
-                            fieldTable?.names?.get(i) ?: "",
+                            identifierNameOf(missingField.name),
                         )
                     ).label(
                         call,
                         bundle.format(
                             "diag.struct-fields",
                             structSymbol.name,
-                            fieldTable?.namesText() ?: "",
+                            fieldNamesText,
                         ),
                     )
                     missingReported = true
@@ -1499,8 +1435,9 @@ class TypeInferencer(val context: CompilerContext) {
             argOrigins.add(r.origin ?: TypeOrigin.Unknown)
             if (i < parameterTypes.size && !r.expectedHandled) {
                 val declType = pushed?.type ?: declaredType
-                val declSpan = pushed?.span ?: fieldTable?.spanOf(i)
-                val declOrigin = pushed?.origin ?: fieldTable?.originAt(i)
+                val fieldNode = if (i < structNode.fields.size) structNode.fields.get(i) else null
+                val declSpan = pushed?.span ?: fieldNode?.name?.span
+                val declOrigin = pushed?.origin ?: fieldNode?.typeOrigin
                 combined.add(Constraint.Equal(r.type, declType, arg.span, declSpan, r.origin, declOrigin))
             }
         }
@@ -1538,7 +1475,7 @@ class TypeInferencer(val context: CompilerContext) {
     private fun structCallOrigin(
         structType: Type,
         fieldTypes: Seq<Type>,
-        call: Expr.Call,
+        call: HirExpr.Call,
         argOrigins: Seq<TypeOrigin>,
     ): TypeOrigin {
         val typeArgs = (structType as? Type.App)?.args ?: return TypeOrigin(call.span)
@@ -1565,14 +1502,14 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 方法引用：类型为 `(接收者, 形参...) -> 结果`，接收者位按访问点的实际类型代入。
      */
-    private fun inferInstanceMember(get: Expr.Get, member: Symbol): InferResult {
+    private fun inferInstanceMember(get: HirExpr.Get, member: Symbol): InferResult {
         val objectResult = inferExpr(get.obj)
         val combined = Seq<Constraint>(objectResult.constraints.size + 1)
         combined.addAll(objectResult.constraints)
         val objectType = solver.read(objectResult.type)
         val isStructInstance = structSymbols.get(typeNameOf(objectType) ?: "") != null
 
-        if (member.values.get(Symbol.STRUCT_METHOD_KEY) == true) {
+        if (decls.isStructMethod(member.id)) {
             return InferResult(methodReferenceType(member, objectType), combined)
         }
         if (!isStructInstance) {
@@ -1595,8 +1532,8 @@ class TypeInferencer(val context: CompilerContext) {
      * - 方法自己声明的类型实参（`p.get<Int>()`）写在**成员名**上（Resolver 挂在 field 标识符上）。
      */
     private fun inferInstanceMethodCall(
-        call: Expr.Call,
-        memberGet: Expr.Get,
+        call: HirExpr.Call,
+        memberGet: HirExpr.Get,
         member: Symbol,
         expected: ExpectedType?,
     ): InferResult {
@@ -1604,10 +1541,9 @@ class TypeInferencer(val context: CompilerContext) {
         val combined = Seq<Constraint>(objectResult.constraints.size + 8)
         combined.addAll(objectResult.constraints)
 
-        val structSymbol = member.values.get(Symbol.STRUCT_METHOD_OWNER_KEY) as? Symbol
-            ?: return InferResult(BuiltinType.Dummy, combined)
+        decls.methodOwnerOf(member.id) ?: return InferResult(BuiltinType.Dummy, combined)
 
-        val explicitArgs = (memberGet.field as? Expr.Identifier)?.generics
+        val explicitArgs = (memberGet.field as? HirExpr.Identifier)?.generics
         if (explicitArgs != null && !explicitArgs.isEmpty) {
             error(bundle.get("diag.method-type-args-not-supported"))
                 .label(memberGet.field, "")
@@ -1675,7 +1611,8 @@ class TypeInferencer(val context: CompilerContext) {
      * 改为直接把接收者的实际类型放进签名首位，由调用处的结构合一按次检查类型。
      */
     private fun methodSignatureFor(member: Symbol, objectType: Type): Type {
-        val structSymbol = member.values.get(Symbol.STRUCT_METHOD_OWNER_KEY) as? Symbol ?: return member.type
+        val ownerDefId = decls.methodOwnerOf(member.id) ?: return member.type
+        val structSymbol = symbolTable.get(ownerDefId) ?: return member.type
         // 用符号当前类型（`(self, 形参...) -> 结果`，[analyzeStructFnStmt] 写入）而不是 typeScheme.body：
         // 非泛型方法的类型方案是声明处的占位（Resolver 挂的 `Fn`），不是可用的签名
         val substituted = substituteStructMember(structSymbol.name, member.type, objectType)
@@ -1700,15 +1637,15 @@ class TypeInferencer(val context: CompilerContext) {
      * 于是 `Option.Some("s")` 对 `Option<Int>` 的错误就报在 `"s"` 上（不再依赖事后收窄）。
      */
     private fun inferEnumVariantCall(
-        call: Expr.Call,
+        call: HirExpr.Call,
         variantSymbol: Symbol,
         expected: ExpectedType?,
     ): InferResult {
-        val explicitArgs = (call.callee as? Expr.Get)?.let { (it.obj as? Expr.Identifier)?.generics }
+        val explicitArgs = (call.callee as? HirExpr.Get)?.let { (it.obj as? HirExpr.Identifier)?.generics }
         val constructorType = instantiateVariant(variantSymbol, call.callee, explicitArgs)
         val payloadTypes = (constructorType as? Type.Func)?.params ?: Seq<Type>(0)
         val enumType = (constructorType as? Type.Func)?.result ?: constructorType
-        val payload = variantSymbol.values.get(Symbol.VARIANT_PAYLOAD_KEY) as? VariantPayload
+        val payload = decls.enumVariantNode(variantSymbol.id)?.payload
 
         val enumApp = enumType as? Type.App
         val expectedApp = expected?.type as? Type.App
@@ -1820,7 +1757,7 @@ class TypeInferencer(val context: CompilerContext) {
     private fun enumCallOrigin(
         enumType: Type,
         payloadTypes: Seq<Type>,
-        call: Expr.Call,
+        call: HirExpr.Call,
         argOrigins: Seq<TypeOrigin>,
     ): TypeOrigin {
         val typeArgs = (enumType as? Type.App)?.args ?: return TypeOrigin(call.span)
@@ -1866,11 +1803,19 @@ class TypeInferencer(val context: CompilerContext) {
      *   能结构化消费期望的分支（字面量/标识符/数组字面量/变体构造器）会就地完成比较并置
      *   [InferResult.expectedHandled]，调用方据此跳过重复的兜底约束。
      */
-    private fun inferExpr(expr: Expr?, expected: ExpectedType? = null): InferResult {
+    private fun inferExpr(expr: HirExpr?, expected: ExpectedType? = null): InferResult {
+        if (expr == null) return InferResult(BuiltinType.Unknown, Seq<Constraint>(0))
+        val result = inferExprUnchecked(expr, expected)
+        // 记录推断期类型；求解结束后由 finalizeTypes 统一读成终态。
+        expr.type = result.type
+        return result
+    }
+
+    private fun inferExprUnchecked(expr: HirExpr?, expected: ExpectedType? = null): InferResult {
         if (expr == null) return InferResult(BuiltinType.Unknown, Seq<Constraint>(0))
 
         return when (expr) {
-            is Expr.Literal -> {
+            is HirExpr.Literal -> {
                 // `null` 就是 `Option.Null` 的惯用拼写（D28）：类型是 `Option<α>`，α 新鲜，
                 // 由上下文约束（`set x : Option<Num> = null` 把它定成 Num）。
                 // 因此它**不能**参与算术，也不会再出现「`null == 0` 为真」这类类型洞。
@@ -1883,12 +1828,12 @@ class TypeInferencer(val context: CompilerContext) {
                 if (expected == null) result else withExpectedCheck(result, expected, expr.span)
             }
 
-            is Expr.Identifier -> {
+            is HirExpr.Identifier -> {
                 val result = inferIdentifier(expr)
                 if (expected == null) result else withExpectedCheck(result, expected, expr.span)
             }
 
-            is Expr.SelfRef -> {
+            is HirExpr.SelfRef -> {
                 // 隐式接收者：方法体内由 Resolver 构造，类型恒为方法所属结构体
                 val symbol = expr.instanceDefId?.let { symbolTable.get(it) }
                 if (symbol == null) {
@@ -1898,7 +1843,7 @@ class TypeInferencer(val context: CompilerContext) {
                 }
             }
 
-            is Expr.Tuple -> {
+            is HirExpr.Tuple -> {
                 // 元组：逐元素推断，产出 Type.TupleType；子项来源按下标对齐（元组元素失配时能指向具体元素）
                 val combined = Seq<Constraint>(0)
                 val elementTypes = Seq<Type>(0)
@@ -1912,17 +1857,17 @@ class TypeInferencer(val context: CompilerContext) {
                 InferResult(Type.TupleType(elementTypes), combined, TypeOrigin(expr.span, elementOrigins))
             }
 
-            is Expr.TypeAnnotation -> {
+            is HirExpr.TypeAnnotation -> {
                 val r = inferExpr(expr.expr, expected)
                 InferResult(r.type, r.constraints, r.origin, r.expectedHandled)
             }
 
-            is Expr.Unary -> {
+            is HirExpr.Unary -> {
                 val r = inferExpr(expr.expr)
                 InferResult(BuiltinType.Unknown, r.constraints)
             }
 
-            is Expr.Binary -> {
+            is HirExpr.Binary -> {
                 val l = inferExpr(expr.left)
                 val r = inferExpr(expr.right)
                 val combined = Seq<Constraint>(0)
@@ -1948,7 +1893,7 @@ class TypeInferencer(val context: CompilerContext) {
                 InferResult(resultType, combined)
             }
 
-            is Expr.Array -> {
+            is HirExpr.Array -> {
                 // 数组字面量：所有元素统一为一个元素类型，产出 Type.Arr(elementType)。
                 // 期望是数组（`Array<T>` / `Arr(T)`）时元素类型**直接取期望的元素类型**，
                 // 于是元素错误就地报在出错的那个元素上（而不是整个数组字面量）。
@@ -1975,7 +1920,7 @@ class TypeInferencer(val context: CompilerContext) {
                 InferResult(Type.Arr(elementType), combined, null, expectedElement != null)
             }
 
-            is Expr.Index -> {
+            is HirExpr.Index -> {
                 // 索引：list 必须是 Array<result>，index 必须是 Int
                 val l = inferExpr(expr.list)
                 val index = inferExpr(expr.index)
@@ -1988,17 +1933,17 @@ class TypeInferencer(val context: CompilerContext) {
                 InferResult(elemVar, combined)
             }
 
-            is Expr.Range -> {
+            is HirExpr.Range -> {
                 val combined = Seq<Constraint>(0)
                 expr.left?.let { combined.addAll(inferExpr(it).constraints) }
                 expr.right?.let { combined.addAll(inferExpr(it).constraints) }
                 InferResult(BuiltinType.Unknown, combined)
             }
 
-            is Expr.Call -> {
+            is HirExpr.Call -> {
                 // 成员调用（实例字段/方法）：成员 DefId 可能还没填（Resolver 不知道接收者的类型），
                 // 先按接收者类型补解析一次，再决定走哪条分支
-                val memberGet = expr.callee as? Expr.Get
+                val memberGet = expr.callee as? HirExpr.Get
                 // `枚举名.变体(...)`：变体构造器调用，直接按载荷检查实参
                 val variantSymbol = enumVariantSymbolOf(expr.callee)
                 if (variantSymbol != null) return inferEnumVariantCall(expr, variantSymbol, expected)
@@ -2009,7 +1954,7 @@ class TypeInferencer(val context: CompilerContext) {
                 // 注意顺序：枚举/结构体构造器要在前面判掉，否则 `Option.Some("s")` 会被当成
                 // 「在类型名 `Option` 上取成员」而报「枚举类型不能作为值使用」
                 val member = instanceMemberOf(expr.callee) ?: (memberGet?.let { resolveInstanceMember(it) })
-                if (member != null && memberGet != null && member.values.get(Symbol.STRUCT_METHOD_KEY) == true) {
+                if (member != null && memberGet != null && decls.isStructMethod(member.id)) {
                     return inferInstanceMethodCall(expr, memberGet, member, expected)
                 }
 
@@ -2021,7 +1966,7 @@ class TypeInferencer(val context: CompilerContext) {
                 // 若 callee 是已知具名函数：取形参声明位置与声明信息（后者用于期望类型下推）
                 val calleeInfo = paramDeclSpansOf(expr.callee)
                 val calleeDecls = paramDeclsOf(expr.callee)
-                val calleeDefId = (expr.callee as? Expr.Identifier)?.defId
+                val calleeDefId = (expr.callee as? HirExpr.Identifier)?.defId
 
                 // 实参：逐个推断；注解类型已知时把「期望类型」下推，错误就地报在实参子表达式上
                 val argResults = Seq<InferResult>(expr.args.size)
@@ -2068,11 +2013,11 @@ class TypeInferencer(val context: CompilerContext) {
                 InferResult(resVar, combined)
             }
 
-            is Expr.Get -> {
+            is HirExpr.Get -> {
                 // `枚举名.变体`：变体访问；单元变体得到枚举类型，带载荷变体得到构造器函数
                 val variantSymbol = enumVariantSymbolOf(expr)
                 if (variantSymbol != null) {
-                    val explicitArgs = (expr.obj as? Expr.Identifier)?.generics
+                    val explicitArgs = (expr.obj as? HirExpr.Identifier)?.generics
                     return InferResult(instantiateVariant(variantSymbol, expr, explicitArgs), Seq(0))
                 }
                 // `枚举名.xxx` 中 xxx 不是变体：Resolver 已报「没有这个变体」，这里静默降级
@@ -2086,7 +2031,7 @@ class TypeInferencer(val context: CompilerContext) {
                 val ot = inferExpr(expr.obj)
                 val combined = Seq<Constraint>(0)
                 combined.addAll(ot.constraints)
-                val fieldName = if (expr.field is Expr.Identifier) (expr.field.token.literal as? String) else null
+                val fieldName = if (expr.field is HirExpr.Identifier) (expr.field.token.literal as? String) else null
                 if (ot.type is Type.Arr && fieldName == "length") {
                     InferResult(BuiltinType.Int, combined)
                 } else {
@@ -2094,12 +2039,103 @@ class TypeInferencer(val context: CompilerContext) {
                 }
             }
 
-            is Expr.Dummy -> InferResult(BuiltinType.Unknown, Seq(0))
-            else -> InferResult(BuiltinType.Unknown, Seq(0))
+            is HirExpr.Dummy -> InferResult(BuiltinType.Unknown, Seq(0))
         }
     }
 
     // region tools
+
+    // ========== 把求解终态写回 HIR ==========
+
+    private fun finalizeTypes(stmt: HirStmt?) {
+        if (stmt == null) return
+        when (stmt) {
+            is HirStmt.Block -> for (child in stmt.stmts) finalizeTypes(child)
+            is HirStmt.ExprStmt -> finalizeExpr(stmt.expr)
+            is HirStmt.If -> {
+                finalizeExpr(stmt.condition)
+                finalizeTypes(stmt.thenBranch)
+                finalizeTypes(stmt.elseBranch)
+            }
+
+            is HirStmt.Match -> {
+                finalizeExpr(stmt.scrutinee)
+                stmt.branches?.forEach { finalizeTypes(it.body) }
+            }
+
+            is HirStmt.Loop -> {
+                stmt.binding?.let { finalizeExpr(it) }
+                stmt.source?.let { finalizeExpr(it) }
+                stmt.condition?.let { finalizeExpr(it) }
+                finalizeTypes(stmt.body)
+            }
+
+            is HirStmt.Fn -> {
+                stmt.params?.forEach { finalizeExpr(it) }
+                stmt.results?.forEach { finalizeExpr(it) }
+                finalizeTypes(stmt.body)
+            }
+
+            is HirStmt.Return -> stmt.expr?.let { finalizeExpr(it) }
+            is HirStmt.Assign -> {
+                finalizeExpr(stmt.`var`)
+                finalizeExpr(stmt.value)
+            }
+
+            is HirStmt.SetVar -> {
+                finalizeExpr(stmt.`var`)
+                if (stmt.assign != null) finalizeTypes(stmt.assign)
+            }
+
+            is HirStmt.Struct -> {
+                for (field in stmt.fields) field.default?.let { finalizeExpr(it) }
+                for (method in stmt.methods) finalizeTypes(method)
+            }
+
+            is HirStmt.Enum, is HirStmt.Break, is HirStmt.Continue -> Unit
+        }
+    }
+
+    private fun finalizeExpr(expr: HirExpr?) {
+        if (expr == null) return
+        expr.type = solver.read(expr.type)
+        when (expr) {
+            is HirExpr.Tuple -> for (element in expr.elements) finalizeExpr(element)
+            is HirExpr.TypeAnnotation -> {
+                finalizeExpr(expr.expr)
+                for (type in expr.types) finalizeExpr(type)
+            }
+
+            is HirExpr.Unary -> finalizeExpr(expr.expr)
+            is HirExpr.Binary -> {
+                finalizeExpr(expr.left)
+                finalizeExpr(expr.right)
+            }
+
+            is HirExpr.Array -> for (element in expr.elements) finalizeExpr(element)
+            is HirExpr.Index -> {
+                finalizeExpr(expr.list)
+                finalizeExpr(expr.index)
+            }
+
+            is HirExpr.Range -> {
+                expr.left?.let { finalizeExpr(it) }
+                expr.right?.let { finalizeExpr(it) }
+            }
+
+            is HirExpr.Call -> {
+                finalizeExpr(expr.callee)
+                for (arg in expr.args) finalizeExpr(arg)
+            }
+
+            is HirExpr.Get -> {
+                finalizeExpr(expr.obj)
+                finalizeExpr(expr.field)
+            }
+
+            is HirExpr.Literal, is HirExpr.Identifier, is HirExpr.SelfRef, is HirExpr.Dummy -> Unit
+        }
+    }
 
     // 根据操作符和操作数类型确定结果类型
     private fun getResultType(operator: Token, leftType: Type?, rightType: Type?): Type {
@@ -2120,18 +2156,18 @@ class TypeInferencer(val context: CompilerContext) {
      * 形参/返回值类型注解 → [Type]。
      *
      * 职责边界（Resolver / TypeSolver 分工）：
-     * - Resolver 只做「类型名 → [DefId]」的名称解析（填在 [Expr.Identifier.defId]），
+     * - Resolver 只做「类型名 → [DefId]」的名称解析（填在 [HirExpr.Identifier.defId]），
      *   本方法**不做任何名字解析**，只查 [SymbolTable] 完成「注解表达式 → Type」的转换；
      * - 生成的 [Constraint.Equal] 由 [TypeSolver] 统一求解。
      *
      * 当前限制：注解语法是**单一类型表达式**（`a: Int`、`r: (Num, Str)`、`x: ?Num`）；
-     * 联合类型 `A | B` 已在 parser 报错（D34），因此 [Expr.TypeAnnotation.types] 在合法代码里恒为
+     * 联合类型 `A | B` 已在 parser 报错（D34），因此 [HirExpr.TypeAnnotation.types] 在合法代码里恒为
      * 1 个元素——这里对长度做防御性断言，不重复报同一条错。
      *
-     * @param typeAnnotation 形参/返回值的 `Expr.TypeAnnotation` 节点（内部注解即类型表达式列表）
+     * @param typeAnnotation 形参/返回值的 `HirExpr.TypeAnnotation` 节点（内部注解即类型表达式列表）
      * @return 注解对应的类型；无注解/无法转换时返回相应占位类型
      */
-    private fun annotationToType(typeAnnotation: Expr.TypeAnnotation): Type {
+    private fun annotationToType(typeAnnotation: HirExpr.TypeAnnotation): Type {
         val variants = typeAnnotation.types
         if (variants.isEmpty) return BuiltinType.Unknown
         if (variants.size != 1) return Type.Dummy
@@ -2145,11 +2181,11 @@ class TypeInferencer(val context: CompilerContext) {
      * - 元组：递归转换元素，产出 [Type.TupleType]；
      * - 无法转换（defId 缺失 / 符号不存在 / 其它表达式）：返回 [Type.Dummy]。
      */
-    private fun variantToType(expr: Expr): Type {
+    private fun variantToType(expr: HirExpr): Type {
         return when (expr) {
-            is Expr.Identifier -> typeArgToType(expr)
+            is HirExpr.Identifier -> typeArgToType(expr)
 
-            is Expr.Tuple -> {
+            is HirExpr.Tuple -> {
                 val elements = Seq<Type>(0)
                 for (e in expr.elements) elements.add(variantToType(e))
                 Type.TupleType(elements)
@@ -2164,7 +2200,7 @@ class TypeInferencer(val context: CompilerContext) {
      *
      * 多个枚举值（`A | B`）已由 [annotationToType] 报「暂不支持」，这里退化为整体注解、不参与下钻。
      */
-    private fun annotationToOrigin(typeAnnotation: Expr.TypeAnnotation): TypeOrigin {
+    private fun annotationToOrigin(typeAnnotation: HirExpr.TypeAnnotation): TypeOrigin {
         val variants = typeAnnotation.types
         if (variants.size != 1) return TypeOrigin(typeAnnotation.span)
         return variantToOrigin(variants[0])
@@ -2175,9 +2211,9 @@ class TypeInferencer(val context: CompilerContext) {
      * 根 span 是**类型表达式本身**（`x: Option<Int>` 里是 `Option<Int>`，不含形参名与冒号），
      * 子项依类型实参展开。
      */
-    private fun variantToOrigin(expr: Expr): TypeOrigin = when (expr) {
-        is Expr.Identifier -> identifierOrigin(expr)
-        is Expr.Tuple -> TypeOrigin(expr.span, expr.elements.map { variantToOrigin(it) })
+    private fun variantToOrigin(expr: HirExpr): TypeOrigin = when (expr) {
+        is HirExpr.Identifier -> identifierOrigin(expr)
+        is HirExpr.Tuple -> TypeOrigin(expr.span, expr.elements.map { variantToOrigin(it) })
         else -> TypeOrigin(expr.span)
     }
 
@@ -2188,7 +2224,7 @@ class TypeInferencer(val context: CompilerContext) {
      * 裸 `Array` 会被转成 `App(Array, [?])`（多一个子项而无源码可指），
      * 下钻时子项越界 → 求解器退化为根 span，即 `Array` 本身。
      */
-    private fun identifierOrigin(expr: Expr.Identifier): TypeOrigin {
+    private fun identifierOrigin(expr: HirExpr.Identifier): TypeOrigin {
         val args = expr.generics
         if (args.isEmpty) return TypeOrigin(expr.span)
         return TypeOrigin(expr.span, args.map { identifierOrigin(it) })
@@ -2208,14 +2244,14 @@ class TypeInferencer(val context: CompilerContext) {
      * - 头部为类型参数 → 高阶类型（kind `* -> *`），报错（TODO）；
      * - 其它 → 报"不接受类型实参"。
      */
-    private fun typeArgToType(expr: Expr.Identifier): Type {
+    private fun typeArgToType(expr: HirExpr.Identifier): Type {
         if(expr.defId == null) return Type.Dummy
 
         val symbol = expr.defId?.let { symbolTable.get(it) }
         val nestedArgs = expr.generics
         if (!nestedArgs.isEmpty) {
             // 嵌套应用 `Head<Args...>`
-            if (symbol?.values?.get(Symbol.TYPE_PARAM_KEY) == true) {
+            if (symbol != null && decls.isTypeParam(symbol.id)) {
                 // TODO: 支持高阶类型（对类型参数应用类型实参 `T<U>`，kind `* -> *`）后移除
                 error(bundle.format("diag.hkt-not-supported", expr.token.literal))
                     .label(expr, bundle.get("diag.hkt-not-supported.help"))
@@ -2223,11 +2259,8 @@ class TypeInferencer(val context: CompilerContext) {
             }
             val argTypes = Seq<Type>(nestedArgs.size)
             for (a in nestedArgs) argTypes.add(typeArgToType(a))
-            if (symbol?.values?.get(Symbol.ENUM_KEY) == true) {
-                return enumAppType(symbol, argTypes, nestedArgs, expr)
-            }
-            if (symbol?.values?.get(Symbol.STRUCT_KEY) == true) {
-                return structAppType(symbol, argTypes, nestedArgs, expr)
+            if (symbol != null && (decls.isEnum(symbol.id) || decls.isStruct(symbol.id))) {
+                return namedTypeApp(symbol, argTypes, nestedArgs, expr)
             }
             return if (symbol?.type == BuiltinType.Array) {
                 if (nestedArgs.size != 1) {
@@ -2249,17 +2282,13 @@ class TypeInferencer(val context: CompilerContext) {
             }
         }
         // 裸标识符
-        if (symbol?.values?.get(Symbol.ENUM_KEY) == true) {
-            // 裸写 `Option`：类型实参全部待推断（与裸 `Array` 的宽松处理一致）
-            return enumAppType(symbol, Seq<Type>(0), null, expr)
-        }
-        if (symbol?.values?.get(Symbol.STRUCT_KEY) == true) {
-            // 裸写 `Wrapper`：类型实参全部待推断
-            return structAppType(symbol, Seq<Type>(0), null, expr)
+        if (symbol != null && (decls.isEnum(symbol.id) || decls.isStruct(symbol.id))) {
+            // 裸写 `Option` / `Wrapper`：类型实参全部待推断（与裸 `Array` 的宽松处理一致）
+            return namedTypeApp(symbol, Seq<Type>(0), null, expr)
         }
         return when {
             symbol == null -> Type.Dummy
-            symbol.values.get(Symbol.TYPE_PARAM_KEY) == true -> symbol.type
+            decls.isTypeParam(symbol.id) -> symbol.type
             symbol.type == BuiltinType.Array ->
                 // 裸 `Array`：宽松视为 `Array<Unknown>`
                 Type.App(BuiltinType.Array, Seq.with(solver.freshVar()))
@@ -2267,33 +2296,6 @@ class TypeInferencer(val context: CompilerContext) {
             else -> symbol.type
         }
     }
-
-    /**
-     * 枚举类型应用 `Option<Int>`。
-     *
-     * - 非泛型枚举 `Color`：`Type.Con("Color")`；写类型实参（`Color<Int>`）报「不接受类型实参」；
-     * - 泛型枚举 `Option<T>`：实参数量必须等于声明的类型参数数量（否则 [diag.type-arg-count]）；
-     *   [argTypes] 为空（裸写 `Option`）时按「全部待推断」补 fresh 变量。
-     *
-     * 两个错误都按 rustc E0107 的口径补全诊断：主 label 带修复提示、多余实参逐个标出并给可应用的
-     * 删除建议、note 指向枚举声明处（[writtenArgs] 为写出来的类型实参 AST，供定位使用）。
-     */
-    private fun enumAppType(
-        symbol: Symbol,
-        argTypes: Seq<Type>,
-        writtenArgs: Seq<Expr.Identifier>?,
-        at: Expr.Identifier,
-    ): Type = namedTypeApp(symbol, Symbol.ENUM_TYPE_PARAM_COUNT_KEY, argTypes, writtenArgs, at)
-
-    /**
-     * 结构体类型应用 `Wrapper<Int>`（泛型 struct 与泛型 enum 走同一套数量检查与诊断）。
-     */
-    private fun structAppType(
-        symbol: Symbol,
-        argTypes: Seq<Type>,
-        writtenArgs: Seq<Expr.Identifier>?,
-        at: Expr.Identifier,
-    ): Type = namedTypeApp(symbol, Symbol.STRUCT_TYPE_PARAM_COUNT_KEY, argTypes, writtenArgs, at)
 
     /**
      * 具名泛型类型应用（枚举 / 结构体共用）：`名字<实参...>` 或裸写 `名字`。
@@ -2306,12 +2308,11 @@ class TypeInferencer(val context: CompilerContext) {
      */
     private fun namedTypeApp(
         symbol: Symbol,
-        paramCountKey: String,
         argTypes: Seq<Type>,
-        writtenArgs: Seq<Expr.Identifier>?,
-        at: Expr.Identifier,
+        writtenArgs: Seq<HirExpr.Identifier>?,
+        at: HirExpr.Identifier,
     ): Type {
-        val declaredCount = symbol.values.get(paramCountKey) as? Int ?: 0
+        val declaredCount = decls.typeParamCountOf(symbol.id)
         if (declaredCount == 0) {
             if (!argTypes.isEmpty) {
                 val diagnostic = error(bundle.format("diag.type-not-generic", symbol.name))
@@ -2362,7 +2363,7 @@ class TypeInferencer(val context: CompilerContext) {
      * @param declaredCount 声明的类型参数数量（区别于 [TypeScheme.typeVars] 的运行时大小——
      *   scheme 求解后可能并入额外的泛化变量，显式实参只对声明的参数计数）
      */
-    private fun instantiateScheme(symbol: Symbol, expr: Expr.Identifier, declaredCount: Int): Type {
+    private fun instantiateScheme(symbol: Symbol, expr: HirExpr.Identifier, declaredCount: Int): Type {
         val explicitArgs = expr.generics
         val argCount = explicitArgs.size
         if (argCount != 0 && argCount != declaredCount) {
@@ -2421,19 +2422,19 @@ class TypeInferencer(val context: CompilerContext) {
     }
 
     // 从 `Identifier` 或 `TypeAnnotation(Identifier, ...)` 中取出标识符
-    private fun unwrapIdentifier(expr: Expr): Expr.Identifier? {
+    private fun unwrapIdentifier(expr: HirExpr): HirExpr.Identifier? {
         return when (expr) {
-            is Expr.Identifier -> expr
-            is Expr.TypeAnnotation -> expr.expr as? Expr.Identifier
+            is HirExpr.Identifier -> expr
+            is HirExpr.TypeAnnotation -> expr.expr as? HirExpr.Identifier
             else -> null
         }
     }
 
     /** 从 `SelfRef` 或 `Annotation(SelfRef, ...)` 中取出隐式接收者标记 */
-    private fun unwrapSelfRef(expr: Expr): Expr.SelfRef? {
+    private fun unwrapSelfRef(expr: HirExpr): HirExpr.SelfRef? {
         return when (expr) {
-            is Expr.SelfRef -> expr
-            is Expr.TypeAnnotation -> expr.expr as? Expr.SelfRef
+            is HirExpr.SelfRef -> expr
+            is HirExpr.TypeAnnotation -> expr.expr as? HirExpr.SelfRef
             else -> null
         }
     }
@@ -2442,8 +2443,8 @@ class TypeInferencer(val context: CompilerContext) {
      * 若 [calleeExpr] 是已知具名函数，返回其形参声明信息（与形参**下标**一一对应，见 [paramDecls]）；
      * 不是具名函数、或无任何声明信息时返回 `null`（调用处退化为只用 span 定位、不下推期望类型）。
      */
-    private fun paramDeclsOf(calleeExpr: Expr): Seq<TypeAnnotation>? {
-        val ident = calleeExpr as? Expr.Identifier ?: return null
+    private fun paramDeclsOf(calleeExpr: HirExpr): Seq<TypeAnnotation>? {
+        val ident = calleeExpr as? HirExpr.Identifier ?: return null
         val defId = ident.defId ?: return null
         return paramDecls.get(defId)
     }
@@ -2459,8 +2460,8 @@ class TypeInferencer(val context: CompilerContext) {
      * @return null 表示 callee 不是已知具名函数（如 lambda、方法引用），
      *         调用处报错将退化为只有使用方 label、没有声明方 label。
      */
-    private fun paramDeclSpansOf(calleeExpr: Expr): Pair<Span, Seq<Span?>>? {
-        val ident = calleeExpr as? Expr.Identifier ?: return null
+    private fun paramDeclSpansOf(calleeExpr: HirExpr): Pair<Span, Seq<Span?>>? {
+        val ident = calleeExpr as? HirExpr.Identifier ?: return null
         val symbol = ident.defId?.let { symbolTable.get(it) } ?: return null
         val fnType = symbol.type as? Type.Func ?: return null
         val spans = Seq<Span?>(fnType.params.size)

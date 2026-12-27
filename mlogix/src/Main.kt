@@ -5,8 +5,10 @@ import arc.util.I18NBundle
 import mlogix.compiler.Compiler
 import mlogix.compiler.core.CompilationMode
 import mlogix.compiler.core.CompilerConfig
+import mlogix.compiler.ir.LayerKind
 import mlogix.util.I18N
 import mlogix.util.Log
+import java.util.*
 
 object Main {
     @JvmStatic
@@ -22,20 +24,30 @@ object Main {
 
         val projectDirectory = userDirectory.child("mlogix_test")
 
-        if (args.size >= 2) {
-            when (args[1]) {
-                "d" -> Log.level = Log.LogType.DEBUG
+        var debug = false
+        val dumpLayers = EnumSet.noneOf(LayerKind::class.java)
+        for (index in 1 until args.size) {
+            val arg = args[index]
+            when {
+                arg == "d" -> debug = true
+                arg.startsWith("-dump=") || arg.startsWith("dump=") -> {
+                    val value = arg.substringAfter("=")
+                    for (name in value.split(",")) {
+                        val layer = LayerKind.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+                        if (layer != null) dumpLayers.add(layer)
+                    }
+                }
             }
         }
+        if (debug) Log.level = Log.LogType.DEBUG
 
         when (args[0]) {
-            "c" -> compile(projectDirectory)
+            "c" -> compile(projectDirectory, CompilerConfig(dumpLayers = dumpLayers))
             "t" -> tokenize(projectDirectory)
         }
     }
 
-    fun compile(projectDirectory: Fi) {
-        val config = CompilerConfig()
+    fun compile(projectDirectory: Fi, config: CompilerConfig = CompilerConfig()) {
         val compiler = Compiler(projectDirectory, config)
         val result = compiler.compile()
     }

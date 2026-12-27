@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 草案 v0.16：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`/`?Int`、`@` 白名单、字段取代 `sensor`、`$[...]` 属性、`Option<T>`/`Null`/`Some`、非空不变式、`??` 判据、`?T` 前缀与联合拒绝、分区不区分客户端已定；R3 已定（宏）；R12 已落地 |
+| 状态 | 草案 v0.18：分层、递归、闭包、`extern`、effect 保序、`Int`/`Num`/`?Int`、`@` 白名单、字段取代 `sensor`、`$[...]` 属性、`Option<T>`/`Null`/`Some`、非空不变式、`??` 判据、`?T` 前缀与联合拒绝、分区不区分客户端已定；R3 已定（宏）；R12 已落地；M0 已落地；`Symbol.values` 已移除 |
 | 适用范围 | `mlogix/src/compiler/` 及后续的中端/后端 |
 | 读者 | 编译器实现者、语言设计者、后续接手的 agent |
 | 维护约定 | 本文件中的**分层**、**不变量**、**决策（D1–D35）** 一旦改动，必须同步更新本文件，否则视为设计回归 |
@@ -171,7 +171,7 @@
 
 `fn`、`struct`（含字段默认值与方法）、`enum`（单元/元组/结构体变体）、`match`、`for`、`while`、`break`/`continue`（可带标签）、`use`（模块导入）、泛型、元组、数组字面量、索引、范围、`self` 隐式接收者、**类型标注**（`Expr.TypeAnnotation`，形如 `x: Num`、`x: ?Num`、`x: Array<?Num>`；联合类型 `A | B` 在 parser 就报错，D34）。
 
-已有 6 个 PassId：`PARSING`、`RESOLUTION`、`DESUGAR`（空壳）、`TYPE_INFERENCE`、`DATAFLOW`（空壳）、`EXHAUSTIVENESS`。
+已有 6 个 PassId：`PARSING`、`RESOLUTION`、`DESUGAR`（M0 起为 AST → HIR，见 6.1）、`TYPE_INFERENCE`（M0 起在 HIR 上运行）、`DATAFLOW`（空壳）、`EXHAUSTIVENESS`。
 
 ### 2.2 规划中
 
@@ -570,6 +570,26 @@ class HirProgram(
 ```
 
 **退出条件**：`HirProgram` 通过类型检查，`EXHAUSTIVENESS` 通过，宏已展开，泛型已消除。
+
+**当前落地（M0）**
+
+- 数据结构：`ir/hir/Hir.kt`（`HirProgram` / `HirStmt` / `HirExpr` / `HirPattern` / `HirLink`）与 `ir/hir/HirPrinter.kt`；
+  `HirProgram.prelude` 承载内置声明（当前是合成的 `Option<T>`）；
+- 下降：`passes/desugar/Desugarer.kt` + `DesugarPass`。`use` 不进入 HIR；`for` / `while` 归一化为
+  `HirStmt.Loop`（`LoopKind` 区分形态）；`break` / `continue` 只保留目标标号。`SetVar.var` 与
+  `Assign.var` 共享同一个 HIR 节点，避免类型推断看到两份左值；
+- 类型推断：`TypeInferencePass` 的输入输出均为 `HirProgram`，在 `HirExpr.type` 上写回求解终态；
+  `ResolutionResult` 只保留在 RESOLUTION 与测试/调试的边界；
+- 声明元数据：`Symbol` 只保留 id/name/type/span/typeScheme，**不再有 `values` bag**。
+  枚举变体/载荷、结构体字段/方法/类型参数个数、方法所属结构体等一律由 HIR 节点与
+  `HirDeclIndex` 提供；结构体字段的语义类型与来源写回 `StructField.semanticType/typeOrigin`，
+  变体载荷写回 `EnumVariant.payload`。RESOLUTION 阶段只使用与单次解析同生命周期的
+  类型化临时声明表（`passes/resolution/ResolutionDecls.kt`），并把内置 `Option` 的 DefId
+  通过 `ResolutionResult.builtinOption` 交给 DESUGAR 合成 prelude；
+- Pipeline：`PARSING → RESOLUTION → DESUGAR → TYPE_INFERENCE`；CLI 新增 `-dump=hir`（Gradle 任务 `:mlogix:compile-hir`）；
+- 过渡状态（M0 未覆盖，留待后续里程碑）：HIR 暂时沿用现有 `Type`（含推断期的 `Type.Var`），泛型
+  单态化之后才满足「HIR 上无 Var」；类型表达式节点保留在 HIR 中；`extern` 链接与 comptime 值
+  尚未实现；`EXHAUSTIVENESS` 的检查仍嵌在 `TYPE_INFERENCE` 求解之后，独立 pass 迁移另行安排。
 
 ### 6.2 L2 — MIR（中端）
 
@@ -1276,9 +1296,9 @@ select __r strictEqual a null b a
 ```
 PARSING
   → [MACRO_EXPAND / COMPTIME]        # 待定，AST 级
-  → RESOLUTION                        # 现状：AST 上做
-  → DESUGAR            (重做)         # AST → HirProgram
-  → TYPE_INFERENCE     (迁移)         # 改为在 HIR 上跑
+  → RESOLUTION                        # 已完成：AST + 作用域 / DefId
+  → DESUGAR                           # ✅ M0：AST → HirProgram
+  → TYPE_INFERENCE                    # ✅ M0：在 HIR 上跑
   → EXHAUSTIVENESS     (迁移)         # 在 HIR 上跑
   → MONOMORPHIZE       (新)           # 泛型消解
   → MIR_BUILD          (新)           # CFG + SSA + effect
@@ -1292,7 +1312,7 @@ PARSING
   → EMIT               (新)
 ```
 
-**注意现有顺序的问题**：现在的 `PassId` 里 `DATAFLOW` 在 `EXHAUSTIVENESS` 之后但在同层。确定性赋值与借用检查都**需要 CFG**，应该挪到 MIR 上；`EXHAUSTIVENESS` 只需要类型信息，留在 HIR。
+**注意现有顺序的问题**：现在的 `PassId` 里 `DATAFLOW` 在 `EXHAUSTIVENESS` 之后但在同层。确定性赋值与借用检查都**需要 CFG**，应该挪到 MIR 上；`EXHAUSTIVENESS` 只需要类型信息，留在 HIR。M0 中 `EXHAUSTIVENESS` 的检查仍嵌在 `TYPE_INFERENCE` 求解之后（见 6.1「当前落地」），独立 pass 迁移另行安排。
 
 ### 9.2 目录划分
 
@@ -1360,7 +1380,7 @@ data class CompilerConfig(
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| **M0** | HIR 定义 + AST→HIR + 类型推断迁移 | 现有测试全绿，`-dump=hir` 可读 |
+| **M0 ✅** | HIR 定义 + AST→HIR + 类型推断迁移 | 现有测试全绿，`-dump=hir` 可读 |
 | **M1** | MIR 构建（CFG/SSA）+ ISEL（`op`/`jump`/`set`）+ Emit | 纯函数程序（无聚合、无闭包）产出可运行 mlog |
 | **M2** | MemIR：结构体 SROA、数组→单 bank、常量池、预算账本、source map | 超限能定位到函数；结构体程序正确 |
 | **M3** | 调用协议 `DIRECT` + 尾调用 + 闭包 B（非逃逸静态记录） | 高阶函数、闭包传参正确 |
@@ -1370,6 +1390,10 @@ data class CompilerConfig(
 | **M7** | 宏 / comptime：先 A（值级 comptime），后 D（卫生语法宏） | 常量求值、常量表、常量字符串拼接可用；语法宏不与调用方变量名冲突 |
 
 **建议的并行度**：M0–M1 单人主线；M2 的 source map 与预算账本可以独立开发（不依赖 M1 完成）。
+
+**M0 落地记录**：HIR 位于 `ir/hir/`，下降位于 `passes/desugar/`，类型推断在 `HirProgram` 上运行并
+把终态类型写回 `HirExpr.type`；现有语义/解析/诊断测试全部通过，新增 `test/hir/HirTest.kt` 覆盖
+`use` 丢弃、循环归一化、HIR 表达式类型与 dump。M0 的过渡状态见 6.1「当前落地（M0）」。
 
 ---
 
@@ -1417,7 +1441,7 @@ data class CompilerConfig(
 | 1 | `Parser.kt` | 抽出 `typeExpr()`（`?` 前缀 + typeAtom），供 `annotation()`、返回值位置与 `generics()` 共用；`?T` 直接产出 `Identifier("Option", generics = [T])`，不再塞 `Identifier("Null")`；联合记号（`|`）一律报 `diag.union-not-supported` | ✅ |
 | 2 | `BuiltinType.kt` | 删 `Null`；增 `Option`（`Con("Option")`）与 `optionOf(α)`、变体名常量；`TokenType.NULL` 不再映射到 `Null`（返回 `Unknown`，由推断器专门处理） | ✅ |
 | 3 | `Resolver.kt` | prelude 移除 `Null`、注册 `Option`（枚举符号 + `Null`/`Some` 变体 + 变体表）；`x: Null` 报 `diag.null-is-variant` | ✅ |
-| 4 | `TypeInferencer.kt` | `null` 字面量类型 → `Option<α>`；`Option` 的枚举/变体类型由 `registerBuiltinOption` 补齐；`annotationToType` 的 `>1 variant` 分支退化为防御性断言；`?: BuiltinType.Null` fallback → `Unknown`；写出来的嵌套 `Option<Option<T>>` 报 `diag.nested-option` | ✅ |
+| 4 | `TypeInferencer.kt` | `null` 字面量类型 → `Option<α>`；`Option` 的枚举/变体类型由 DESUGAR 合成的 HIR prelude 走统一的 `analyzeEnumStmt`；`annotationToType` 的 `>1 variant` 分支退化为防御性断言；`?: BuiltinType.Null` fallback → `Unknown`；写出来的嵌套 `Option<Option<T>>` 报 `diag.nested-option` | ✅ |
 | 5 | `Pattern.kt` + `ExhaustivenessChecker.kt` | 新增 `Pattern.Null`：`null` 模式要求被匹配值是 `Option<α>`，并归一化成 `Option.Null` 计入覆盖 | ✅ |
 | 6 | L3 布局 | null-niche 降级：`Option<T>` 的 `Null` → `null`、`Some(x)` → `x`；`Option<Option<T>>` 报错 | 🟡 写出来的嵌套已在第 4 步报错；**降级本身等 L3 存在后实现**（当前代码还没有 MemIR） |
 
@@ -1750,3 +1774,24 @@ data class CompilerConfig(
    语法宏后置并采用 D 的卫生语义；宏定义可跨文件经 `use` 导出，展开 AST 记定义/调用双 span。
 2. 宏定位为与编译期常量、函数内联、泛型单态化共同覆盖代码生成（D37）；能用前三者解决的不用宏。
 3. 11.2 已清空；Q1 / 6.0 / M7 / D11 同步更新，新增 11.4 记录宏模型细节。
+
+### v0.17 修正（对 v0.16）
+
+1. **M0 落地**：新增 HIR 数据结构与 `DESUGAR` pass，类型推断迁移到 `HirProgram`；
+   Pipeline 变为 `PARSING → RESOLUTION → DESUGAR → TYPE_INFERENCE`。
+2. `use` 被丢弃，`for`/`while` 归一化为 `HirStmt.Loop`，`break`/`continue` 的目标变成字符串标号。
+3. 新增 `-dump=hir`（Gradle `:mlogix:compile-hir`）与 `test/hir/HirTest.kt`；现有测试全绿。
+4. 记录 M0 过渡状态：HIR 暂时沿用现有 `Type`（泛型单态化前仍可能含 `Type.Var`），
+   类型表达式节点保留，`extern`/comptime 缺席，`EXHAUSTIVENESS` 仍嵌在 `TYPE_INFERENCE` 内。
+
+### v0.18 修正（对 v0.17）
+
+1. **删除 `Symbol.values`**：符号表记录只保留 id/name/type/span/typeScheme。声明形状查询统一走
+   `HirDeclIndex`（枚举变体、结构体字段/方法、类型参数、方法所属结构体、类型参数个数）。
+2. `StructField.semanticType/typeOrigin` 与 `EnumVariant.payload` 成为 HIR 上的语义字段；
+   结构体字段类型/来源不再回写符号。
+3. `Option<T>` 在 DESUGAR 中由 `ResolutionResult.builtinOption` 的 DefId 合成为 `HirProgram.prelude`，
+   类型推断不再为内置枚举写特殊分支。RESOLUTION 的成员表只作为解析期临时数据
+   （`passes/resolution/ResolutionDecls.kt`）。
+4. 去掉推断期的 `"inferred"` / `"final"` 临时槽：`inferred` 变为 TypeInferencer 本地强类型
+   `pendingSymbolTypes` map，`final` 不再存储；求解终态统一回写 `Symbol.type` 与 HIR 表达式类型。

@@ -10,7 +10,12 @@ import mlogix.compiler.core.SourceMap
 import mlogix.compiler.core.token.Token
 import mlogix.compiler.core.token.TokenPrinter
 import mlogix.compiler.diagnostic.DiagHandler
+import mlogix.compiler.ir.LayerKind
 import mlogix.compiler.ir.ResolutionResult
+import mlogix.compiler.ir.hir.HirPrinter
+import mlogix.compiler.ir.hir.HirProgram
+import mlogix.compiler.passes.desugar.DesugarPass
+import mlogix.compiler.passes.desugar.Desugarer
 import mlogix.compiler.passes.parsing.Lexer
 import mlogix.compiler.passes.parsing.Parser
 import mlogix.compiler.passes.parsing.ParsingPass
@@ -34,20 +39,34 @@ class Compiler(projectPath: Fi, private val config: CompilerConfig) {
         val timer = PhaseTimer()
         when (config.mode) {
             CompilationMode.ALL -> {
-                val pipeline: Pipeline<SourceFile, ResolutionResult> =
+                var resolutionResult: ResolutionResult? = null
+                val pipeline: Pipeline<SourceFile, HirProgram> =
                     Pipeline.from(ParsingPass(Parser(Lexer(context), context)))
                         .then(Pipeline.from(ResolutionPass(Resolver(context))))
+                        .then(
+                            Pipeline<ResolutionResult, ResolutionResult> { resolved, _, _ ->
+                                resolutionResult = resolved
+                                resolved
+                            }
+                        )
+                        .then(Pipeline.from(DesugarPass(Desugarer(context))))
                         .then(Pipeline.from(TypeInferencePass(TypeInferencer(context))))
 
                 // 遍历
                 walk { sourceFile ->
-                    val result = pipeline.execute(sourceFile, sourceFile, timer) // 类型为 ResolutionResult
+                    resolutionResult = null
+                    val result = pipeline.execute(sourceFile, sourceFile, timer) // 类型为 HirProgram
 
                     if (Log.isAllowed(Log.LogType.DEBUG)) {
-                        ASTPrinter.print(result.ast, sourceFile)
-                        println()
+                        resolutionResult?.let {
+                            ASTPrinter.print(it.ast, sourceFile)
+                            println()
+                            println(it.symbolTable.pretty())
+                        }
+                    }
 
-                        println(result.symbolTable.pretty())
+                    if (LayerKind.HIR in config.dumpLayers) {
+                        HirPrinter.print(result)
                     }
                 }
             }
